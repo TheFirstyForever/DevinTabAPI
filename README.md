@@ -67,23 +67,35 @@ Devin Desktop has **no extension API**. The session view offers a fixed set of b
 
 ### 1. Patch the client
 
-Python 3.8+ is the only requirement for the reference patcher:
+The recommended path is the Rust CLI — a single self-contained binary, no runtime dependencies. Build it once (see *Building the Rust CLI* below) or grab a release binary, then:
+
+```bat
+devin-tab-cli.exe apply
+```
+
+Expected output: every line is `PATCHED`. If a rule reports neither pristine nor patched state, the client build has changed since the signatures were written — see *Troubleshooting*. The CLI auto-locates the client install (override with `--path` if you have a non-standard location), creates `.bak` backups before the first modification, and every apply re-injects fresh runtime/plugin code — iterating on a plugin is just `apply` again, no manual restore needed.
+
+You can check what *would* happen before touching anything:
+
+```bat
+devin-tab-cli.exe verify
+```
+
+**Alternative: the Python patcher.** `core/patch.py` is the original reference implementation — useful if you want to read or hack on the patching logic itself (it is a single short file). It requires Python 3.8+ and uses exact-string anchors instead of regex signatures:
 
 ```bat
 py core\patch.py --apply
 ```
 
-Expected output: every line is `PATCHED:` or `already (skip):`. If you see `!! ANCHOR NOT FOUND`, the client build has changed since the signatures were written — see *Troubleshooting*.
-
-> **Note — install path.** `core/patch.py` locates client assets at the default per-machine install location `C:\Users\<you>\AppData\Local\Programs\Devin\resources\app\out\vs\workbench\devin-webapp-host\assets`. The copy in this repo currently has a hardcoded absolute path near the top of the file (`ASSETS = ...`); adjust it to your machine if your username differs. The Rust CLI does not have this problem — it auto-locates the install and accepts `--app-dir`.
+> **Note — install path.** `core/patch.py` has a hardcoded absolute path near the top of the file (`ASSETS = ...`); adjust it to your machine if your username differs. The Rust CLI does not have this problem — it auto-locates the install.
 
 ### 2. Verify
 
 ```bat
-py core\patch.py --status
+devin-tab-cli.exe status
 ```
 
-Every entry should report `PATCHED`, plus `runtime bundle: injected` and the list of plugins found on disk.
+Every entry should report `PATCHED`, plus `runtime bundle: injected`.
 
 ### 3. Restart Devin Desktop fully
 
@@ -92,7 +104,7 @@ A reload (`Ctrl+R`) is **not** enough — Electron caches compiled modules in me
 ### 4. Unpatch / restore
 
 ```bat
-py core\patch.py --restore
+devin-tab-cli.exe restore
 ```
 
 This copies every `.bak` back over the patched file, returning the client to a byte-identical pristine state. Restart the client afterwards.
@@ -312,7 +324,7 @@ cd core-rust
 cargo build --release
 ```
 
-The binary lands at `core-rust/target/release/devin-tab-cli.exe` with subcommands `apply`, `restore`, `status`, `verify`, `daemon`, `update-sigs` (see `--help`). `verify` checks every signature regex against the live client files without changing anything; `apply` is byte-identical to the Python patcher (validated by the golden test: regex-applied output matches the reference patcher byte for byte).
+The binary lands at `core-rust/target/release/devin-tab-cli.exe` with subcommands `apply`, `restore`, `status`, `verify`, `daemon` (see `--help`). `verify` checks every signature regex against the live client files without changing anything; `apply` produces output equivalent to the Python reference patcher — validated byte for byte on a live client install: with injected sections stripped, the patched files are identical modulo whitespace, and the injected runtime/plugin payloads match exactly. Repeat applies are byte-idempotent, so iterating on plugin code is just `apply` again.
 
 Windows build notes:
 
@@ -372,7 +384,7 @@ Walkthrough:
 
 1. **Create the plugin folder** `plugins/hello-world-tab/` next to the patcher and put the file in it as `plugin.js` (or use a `devin-tab.json` manifest with an `entry` field).
 2. **Mind the CSP.** Everything is DOM API — `createElement`/`textContent`/`appendChild`. Never `innerHTML`: the client's TrustedTypes policy will throw and your tab will fail to render.
-3. **Re-apply the patches.** The patcher bundles plugin code into the client at patch time: `py core/patch.py --apply` refreshes the injected bundle in place. Then **fully restart** the client.
+3. **Re-apply the patches.** The patcher bundles plugin code into the client at patch time: `devin-tab-cli.exe apply` strips the previous injection and re-injects fresh plugin code in place (byte-idempotent — repeat applies don't grow the file). Then **fully restart** the client.
 4. **Open your tab** from the **+** menu of any session tab panel. The patcher statically injects your `dta_<id>` type into the client's menu catalog at patch time, so the menu sees it from the first frame — no runtime race.
 5. **Iterate.** Editing the plugin file alone does nothing — the client runs the bundled copy. Re-apply patches and restart after every change. (Yes, this is slow; a watcher workflow is on the roadmap.)
 6. **Add a backend** when you need one: drop a manifest plus executable into `~/.devin/tabs/<id>/`, run `devin-tab-cli daemon`, and use `context.rpc.invoke` / `context.rpc.subscribe`. Your backend can be written in anything that can read stdin and write stdout — the protocol is newline-delimited JSON.

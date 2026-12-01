@@ -53,8 +53,6 @@ enum Commands {
     Verify,
     /// Run the tab bridge daemon (WebSocket router on 127.0.0.1:8793).
     Daemon,
-    /// Update or probe signatures.
-    UpdateSigs,
 }
 
 fn main() {
@@ -79,10 +77,6 @@ fn run() -> Result<()> {
         Commands::Apply => apply_command(&cli),
         Commands::Restore => restore_command(&cli),
         Commands::Daemon => daemon::run(),
-        Commands::UpdateSigs => {
-            println!("not implemented yet");
-            Ok(())
-        }
     }
 }
 
@@ -110,10 +104,6 @@ fn apply_command(cli: &Cli) -> Result<()> {
         BundleOutcome::Injected => patcher::ApplyReport {
             rule_id: "15_runtime_bundle".to_string(),
             status: ApplyStatus::Applied,
-        },
-        BundleOutcome::Already => patcher::ApplyReport {
-            rule_id: "15_runtime_bundle".to_string(),
-            status: ApplyStatus::Already,
         },
         BundleOutcome::Skipped(reason) => patcher::ApplyReport {
             rule_id: "15_runtime_bundle".to_string(),

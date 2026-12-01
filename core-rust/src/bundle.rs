@@ -5,15 +5,13 @@
 //! BEFORE the last occurrence of `export{` (rfind semantics). Injected blocks
 //! are wrapped in DTA markers so they can be stripped and refreshed later.
 //!
-//! NOTE ON REFRESH SEMANTICS: the python reference stripped and re-injected
-//! on every apply. That process is NOT byte-idempotent (each cycle leaves
-//! the separator newlines behind, growing the file), and the golden test
-//! requires repeat applies to be byte-stable. This implementation therefore
-//! treats the presence of "DTA-RUNTIME-BEGIN" as the injected-state detector
-//! and skips re-injection entirely; a genuinely changed plugin set is
-//! refreshed by restore+apply instead. strip_injected() is still applied
-//! before any real injection so a partially-injected file (plugin markers
-//! without the runtime marker) is cleaned first.
+//! NOTE ON REFRESH SEMANTICS: like the python reference, every apply strips
+//! the previous injection and re-injects fresh runtime+plugin code, so
+//! iterations propagate without a manual restore. Unlike the python
+//! reference — which leaked one separator newline per cycle, growing the
+//! file — strip_injected() consumes the newline runs surrounding the
+//! markers, making repeat applies byte-idempotent: same inputs in, same
+//! bytes out.
 
 use crate::backup;
 use crate::patcher::{read_universal, write_text_mode};
@@ -26,8 +24,10 @@ pub const PLUGIN_BEGIN_PREFIX: &str = ";// ==== DTA-PLUGIN-BEGIN ";
 pub const PLUGIN_END_PREFIX: &str = ";// ==== DTA-PLUGIN-END ";
 pub const MARKER_SUFFIX: &str = " ====";
 
-/// Scan `<project>/plugins/*/plugin.js` in directory-name order, exactly like
-/// collect_plugins() in core/patch.py. Plugin code is trimmed.
+/// Scan `<project>/plugins/*/`, reading the entry filename from each plugin's
+/// `devin-tab.json` manifest (`entry` field, fallback `plugin.js`), in
+/// directory-name order — exactly like collect_plugins() in core/patch.py.
+/// Plugin code is trimmed.
 pub fn collect_plugins(project_root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let plugins_dir = project_root.join("plugins");
@@ -44,7 +44,21 @@ pub fn collect_plugins(project_root: &Path) -> Vec<(String, String)> {
     names.sort();
 
     for name in names {
-        let plugin_file = plugins_dir.join(&name).join("plugin.js");
+        let plugin_dir = plugins_dir.join(&name);
+        let mut entry = "plugin.js".to_string();
+        let manifest = plugin_dir.join("devin-tab.json");
+        if manifest.is_file() {
+            if let Ok(text) = read_universal(&manifest) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(e) = value.get("entry").and_then(|v| v.as_str()) {
+                        if !e.is_empty() {
+                            entry = e.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let plugin_file = plugin_dir.join(&entry);
         if plugin_file.is_file() {
             if let Ok(code) = read_universal(&plugin_file) {
                 out.push((name, code.trim().to_string()));
@@ -111,11 +125,22 @@ pub fn plugin_bundle(project_root: &Path) -> Result<String, String> {
 pub fn strip_injected(contents: &str) -> String {
     let mut data = contents.to_string();
 
+    // Newline hygiene: the injection layout contributes its own separator
+    // newlines around markers. Consuming the surrounding \n runs here makes
+    // strip+reinject byte-idempotent — repeat applies neither grow the file
+    // (the python reference accumulated one newline per cycle) nor go stale.
     loop {
         let Some(begin) = data.find(RUNTIME_BEGIN) else { break };
         let Some(end) = data.find(RUNTIME_END) else { break };
-        let end = end + RUNTIME_END.len();
-        data = format!("{}{}", &data[..begin], &data[end..]);
+        let mut start = begin;
+        while start > 0 && data.as_bytes()[start - 1] == b'\n' {
+            start -= 1;
+        }
+        let mut end = end + RUNTIME_END.len();
+        while end < data.len() && data.as_bytes()[end] == b'\n' {
+            end += 1;
+        }
+        data = format!("{}{}", &data[..start], &data[end..]);
     }
 
     loop {
@@ -125,13 +150,20 @@ pub fn strip_injected(contents: &str) -> String {
             break;
         };
         let name_end = search_from + relative_name_end;
-        let name = &data[search_from..name_end];
+        let name = &data[search_from..name_end].to_string();
         let end_marker = format!("{PLUGIN_END_PREFIX}{name}{MARKER_SUFFIX}");
         let Some(relative_end) = data[name_end..].find(&end_marker) else {
             break;
         };
-        let end = name_end + relative_end + end_marker.len();
-        data = format!("{}{}", &data[..begin], &data[end..]);
+        let mut start = begin;
+        while start > 0 && data.as_bytes()[start - 1] == b'\n' {
+            start -= 1;
+        }
+        let mut end = name_end + relative_end + end_marker.len();
+        while end < data.len() && data.as_bytes()[end] == b'\n' {
+            end += 1;
+        }
+        data = format!("{}{}", &data[..start], &data[end..]);
     }
 
     data
@@ -141,7 +173,6 @@ pub fn strip_injected(contents: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundleOutcome {
     Injected,
-    Already,
     Skipped(String),
 }
 
@@ -194,14 +225,9 @@ pub fn inject_runtime_bundle(
         }
     };
 
-    // Injected-state detector: presence of the runtime marker. Skipping here
-    // (rather than strip+reinject like the python reference) is what makes
-    // repeat applies byte-stable — see the module docstring.
-    if contents.contains(RUNTIME_BEGIN) {
-        return (BundleOutcome::Already, Some(path));
-    }
-
-    // Refresh hygiene: clean partial injections before splicing.
+    // Always strip+reinject: strip_injected consumes the separator newlines
+    // around markers, so repeat applies stay byte-stable while refreshed
+    // runtime/plugin code always propagates — no manual restore needed.
     let stripped = strip_injected(&contents);
     let Some(index) = stripped.rfind("export{") else {
         return (
