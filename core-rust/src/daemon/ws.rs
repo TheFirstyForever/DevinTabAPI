@@ -16,6 +16,20 @@ use super::{dlog, error_message, workshop};
 pub const BIND_ADDR: &str = "127.0.0.1:8793";
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum frames accepted in a single `acp.tap` call. The client runtime
+/// batches at most 30 frames per flush, so this is 3x+ headroom over the
+/// legitimate contract — the daemon cannot trust local clients to stay
+/// within it, and every accepted batch is cloned into each backend queue.
+pub const ACP_TAP_MAX_FRAMES: usize = 100;
+/// Maximum serialized size of the `frames` array in one `acp.tap` call.
+/// Legitimate batches are 30 frames of session/update chunks — typically
+/// single-digit kilobytes total; even pathologically fat tool-output chunks
+/// stay well under 1 MiB per batch. 2 MiB rejects abuse without ever
+/// false-positiveing on real streaming, and caps per-call clone/fanout cost.
+/// Must stay below router::TAP_INFLIGHT_BUDGET_BYTES so one maximum-size
+/// batch always fits an empty backend queue.
+pub const ACP_TAP_MAX_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+
 pub async fn handle_connection(stream: TcpStream, router: Arc<Router>) {
     let ws = match tokio_tungstenite::accept_async(stream).await {
         Ok(ws) => ws,
@@ -135,23 +149,40 @@ fn handle_daemon_local(conn_id: u64, id: Value, method: &str, params: Option<&Va
 /// Daemon-local live ACP tap: validate only the outer `frames` array and fan it
 /// out verbatim to every running backend. Individual frames stay opaque — the
 /// daemon is a router, not an ACP parser, and must not retain streaming state.
+///
+/// Size limits are enforced BEFORE anything is cloned or broadcast: frame
+/// count and serialized byte budget. Violations are invalid-params rejections
+/// (-32602), same class as a missing/malformed array — the client runtime
+/// fires and forgets, so telemetry loss on abuse is the correct outcome.
 fn handle_acp_tap(conn_id: u64, id: Value, params: Option<&Value>, router: &Arc<Router>) {
-    let invalid = || {
-        router.send_to_conn(conn_id, error_message(&id, -32602, "invalid params: missing frames array"));
+    let reject = |message: &str| {
+        router.send_to_conn(conn_id, error_message(&id, -32602, message));
     };
 
-    let Some(frames) = params.and_then(|p| p.get("frames")).cloned() else {
-        return invalid();
+    let Some(frames) = params.and_then(|p| p.get("frames")) else {
+        return reject("invalid params: missing frames array");
     };
-    if !frames.is_array() {
-        return invalid();
+    let Some(frame_list) = frames.as_array() else {
+        return reject("invalid params: missing frames array");
+    };
+    if frame_list.len() > ACP_TAP_MAX_FRAMES {
+        return reject("invalid params: too many frames in one call");
+    }
+    // Serialize once: the output both measures the byte budget and becomes
+    // the payload of the broadcast line — the array is never cloned.
+    let frames_json = match serde_json::to_string(frames) {
+        Ok(text) => text,
+        // Unreachable in practice: every map key in parsed JSON is a string.
+        Err(_) => return reject("invalid params: frames not serializable"),
+    };
+    if frames_json.len() > ACP_TAP_MAX_BYTES {
+        return reject("invalid params: frames payload too large");
     }
 
-    let event = json!({
-        "type": "acp-tap",
-        "frames": frames,
-    });
-    let backends = router.broadcast_to_backends(event.to_string());
+    // The envelope is a fixed daemon-owned shape, so composing it around the
+    // already-serialized array is exact and avoids a second serialization pass.
+    let event_line = format!("{{\"type\":\"acp-tap\",\"frames\":{frames_json}}}");
+    let backends = router.broadcast_tap(event_line);
     let response = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -200,7 +231,7 @@ fn handle_invoke(conn_id: u64, id: Value, params: Option<&Value>, router: &Arc<R
             }
             let line = backend_msg.to_string();
 
-            if cmd_tx.send(line).is_err() {
+            if cmd_tx.send_rpc(line).is_err() {
                 // Channel died between liveness check and send — same as dead.
                 router.cancel_invoke(&rewritten_id);
                 router.send_to_conn(conn_id, error_message(&id, -32002, "backend unavailable"));
@@ -251,6 +282,7 @@ fn handle_subscription(conn_id: u64, id: Value, params: Option<&Value>, subscrib
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::router::{backend_pipe_with_budget, BackendRx};
     use tokio::sync::mpsc;
 
     fn router_with_backends(
@@ -259,13 +291,25 @@ mod tests {
         Arc<Router>,
         u64,
         mpsc::UnboundedReceiver<String>,
-        Vec<mpsc::UnboundedReceiver<String>>,
+        Vec<BackendRx>,
+    ) {
+        router_with_backends_and_budget(tabs, crate::daemon::router::TAP_INFLIGHT_BUDGET_BYTES)
+    }
+
+    fn router_with_backends_and_budget(
+        tabs: &[&str],
+        tap_budget: usize,
+    ) -> (
+        Arc<Router>,
+        u64,
+        mpsc::UnboundedReceiver<String>,
+        Vec<BackendRx>,
     ) {
         let tab_ids: Vec<String> = tabs.iter().map(|tab| (*tab).to_string()).collect();
         let router = Arc::new(Router::new(&tab_ids));
         let mut backend_rxs = Vec::new();
         for (index, tab) in tab_ids.iter().enumerate() {
-            let (backend_tx, backend_rx) = mpsc::unbounded_channel();
+            let (backend_tx, backend_rx) = backend_pipe_with_budget(tap_budget);
             router.set_backend_process(tab, 100u32 + index as u32, backend_tx);
             backend_rxs.push(backend_rx);
         }
@@ -279,6 +323,25 @@ mod tests {
         serde_json::from_str(&line).expect("protocol line must be valid JSON")
     }
 
+    fn recv_backend_json(rx: &mut BackendRx) -> Value {
+        let line = rx
+            .try_recv()
+            .expect("expected a queued backend line")
+            .into_line();
+        serde_json::from_str(&line).expect("backend line must be valid JSON")
+    }
+
+    /// Build an acp.tap request frame for the wire-level handler.
+    fn tap_request(id: &str, frames: Value) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "acp.tap",
+            "params": { "frames": frames }
+        })
+        .to_string()
+    }
+
     #[test]
     fn acp_tap_broadcasts_opaque_frames_to_every_backend() {
         let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a", "tab-b"]);
@@ -286,18 +349,12 @@ mod tests {
             {"method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"agent_message_chunk"}}},
             {"method":"session/update","params":{"sessionId":"def","opaque":[1,2,3]}}
         ]);
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": "fw-9",
-            "method": "acp.tap",
-            "params": { "frames": frames.clone() }
-        })
-        .to_string();
+        let request = tap_request("fw-9", frames.clone());
 
         handle_frontend_message(conn_id, &request, &router);
 
         for backend_rx in &mut backend_rxs {
-            let event = recv_json(backend_rx);
+            let event = recv_backend_json(backend_rx);
             assert_eq!(event, json!({ "type": "acp-tap", "frames": frames.clone() }));
         }
         let response = recv_json(&mut conn_rx);
@@ -322,7 +379,7 @@ mod tests {
 
         handle_frontend_message(conn_id, &request, &router);
 
-        let event = recv_json(&mut backend_rxs[0]);
+        let event = recv_backend_json(&mut backend_rxs[0]);
         assert_eq!(event, json!({ "type": "acp-tap", "frames": [] }));
         let response = recv_json(&mut conn_rx);
         assert_eq!(response["result"], json!({ "ok": true, "backends": 1 }));
@@ -346,5 +403,120 @@ mod tests {
             let response = recv_json(&mut conn_rx);
             assert_eq!(response["error"]["code"], json!(-32602));
         }
+    }
+
+    #[test]
+    fn acp_tap_rejects_frame_count_over_limit_without_broadcast() {
+        let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a"]);
+        let frames: Vec<Value> = (0..ACP_TAP_MAX_FRAMES + 1).map(|_| json!({"method":"session/update"})).collect();
+        let request = tap_request("fw-12", json!(frames));
+
+        handle_frontend_message(conn_id, &request, &router);
+
+        assert!(backend_rxs[0].try_recv().is_err(), "over-limit frames must not reach backends");
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn acp_tap_accepts_exactly_max_frames() {
+        let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a"]);
+        let frames: Vec<Value> = (0..ACP_TAP_MAX_FRAMES).map(|index| json!({"method":"session/update","n":index})).collect();
+        let request = tap_request("fw-13", json!(frames));
+
+        handle_frontend_message(conn_id, &request, &router);
+
+        let event = recv_backend_json(&mut backend_rxs[0]);
+        assert_eq!(event["type"], json!("acp-tap"));
+        assert_eq!(event["frames"].as_array().expect("frames array").len(), ACP_TAP_MAX_FRAMES);
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["result"], json!({ "ok": true, "backends": 1 }));
+    }
+
+    /// Frames of one ASCII string serialize predictably:
+    /// `[` + `"` + content + `"` + `]` = content length + 4 bytes.
+    fn frames_of_exact_serialized_len(total: usize) -> Value {
+        json!(["a".repeat(total - 4)])
+    }
+
+    #[test]
+    fn acp_tap_rejects_frames_over_byte_budget_without_broadcast() {
+        let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a"]);
+        let frames = frames_of_exact_serialized_len(ACP_TAP_MAX_BYTES + 1);
+        assert_eq!(serde_json::to_string(&frames).unwrap().len(), ACP_TAP_MAX_BYTES + 1);
+        let request = tap_request("fw-14", frames);
+
+        handle_frontend_message(conn_id, &request, &router);
+
+        assert!(backend_rxs[0].try_recv().is_err(), "oversized frames must not reach backends");
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn acp_tap_accepts_frames_exactly_at_byte_budget() {
+        let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a"]);
+        let frames = frames_of_exact_serialized_len(ACP_TAP_MAX_BYTES);
+        assert_eq!(serde_json::to_string(&frames).unwrap().len(), ACP_TAP_MAX_BYTES);
+        let request = tap_request("fw-15", frames);
+
+        handle_frontend_message(conn_id, &request, &router);
+
+        let event = recv_backend_json(&mut backend_rxs[0]);
+        assert_eq!(event["type"], json!("acp-tap"));
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["result"], json!({ "ok": true, "backends": 1 }));
+    }
+
+    // tokio runtime needed: the invoke path spawns the 30s timeout task.
+    #[tokio::test]
+    async fn acp_tap_drops_when_backend_inflight_budget_exhausted_but_invoke_survives() {
+        // Tiny budget: two small batches fill it, the third must drop.
+        let (router, conn_id, mut conn_rx, mut backend_rxs) =
+            router_with_backends_and_budget(&["tab-a"], 1024);
+        // One frame whose serialized tap line is ~600 bytes: envelope overhead
+        // plus the padded string; exact size does not matter, only that two
+        // batches exceed the 1024-byte budget.
+        let frames = json!([{"method":"session/update","params":{"chunk":"x".repeat(500)}}]);
+        let request = tap_request("fw-16", frames.clone());
+
+        // First batch: accepted.
+        handle_frontend_message(conn_id, &request, &router);
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["result"], json!({ "ok": true, "backends": 1 }));
+
+        // Second batch: pushes in-flight bytes past the budget → dropped for
+        // the backend, so zero queues accept it — but the call itself is
+        // well-formed and still returns ok with the honest count.
+        handle_frontend_message(conn_id, &request, &router);
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["result"], json!({ "ok": true, "backends": 0 }));
+
+        // Only one batch ever reached the backend queue.
+        let first = recv_backend_json(&mut backend_rxs[0]);
+        assert_eq!(first["type"], json!("acp-tap"));
+        assert!(backend_rxs[0].try_recv().is_err(), "dropped tap must not be queued");
+
+        // Invariant under test: invoke/RPC traffic is NOT subject to the tap
+        // budget and is never dropped behind a stuck tap consumer.
+        let invoke = json!({
+            "jsonrpc": "2.0",
+            "id": "fw-17",
+            "method": "invoke",
+            "params": { "tab": "tab-a", "method": "subagents.list", "params": {} }
+        })
+        .to_string();
+        handle_frontend_message(conn_id, &invoke, &router);
+        let rpc_line = backend_rxs[0]
+            .try_recv()
+            .expect("invoke must be queued even with a full tap budget")
+            .into_line();
+        let rpc_json: Value = serde_json::from_str(&rpc_line).unwrap();
+        assert_eq!(rpc_json["method"], json!("subagents.list"));
+
+        // After the consumer drains, tap events are accepted again.
+        let frames_json = serde_json::to_string(&frames).unwrap();
+        let event_line = format!("{{\"type\":\"acp-tap\",\"frames\":{frames_json}}}");
+        assert_eq!(router.broadcast_tap(event_line), 1, "drained budget must accept taps again");
     }
 }

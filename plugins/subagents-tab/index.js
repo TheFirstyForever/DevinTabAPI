@@ -1225,6 +1225,86 @@
       if (!dead) render();
     }, 30000));
 
+    // ---------- 500ms data heartbeat ----------
+    // pushes alone proved unreliable in practice, so the tab re-polls the
+    // daemon twice a second — but re-renders ONLY when the fingerprint of the
+    // visible data actually changed, so scroll position and selection survive
+
+    function agentsFingerprint() {
+      var parts = [];
+      for (var i = 0; i < state.agents.length; i++) {
+        var a = state.agents[i] || {};
+        parts.push([a.agent_id, a.session_id, statusInfo(a).key, a.updated_at, a.n_messages].join(':'));
+      }
+      return parts.join('|');
+    }
+
+    // cheap non-cryptographic fold over a string — enough to detect content
+    // changes, not a security boundary
+    function foldString(hash, s) {
+      for (var k = 0; k < s.length; k++) {
+        hash = ((hash << 5) - hash + s.charCodeAt(k)) | 0;
+      }
+      return hash;
+    }
+
+    function messagesFingerprint() {
+      var m = state.messages || [];
+      // honest content hash over EVERY message: catches streaming appends,
+      // intermediate edits and same-length replacements alike. Cost is a few
+      // ms even for large chains — negligible at 2 polls/sec
+      var h = m.length;
+      for (var i = 0; i < m.length; i++) {
+        var msg = m[i] || {};
+        h = foldString(h, '\x01' + (msg.node || '') + '\x02' + (msg.role || '') +
+          '\x03' + (msg.ts || '') + '\x04' + (msg.content || '') + '\x05' + (msg.thinking || ''));
+        if (msg.tool_calls) {
+          for (var j = 0; j < msg.tool_calls.length; j++) {
+            var tc = msg.tool_calls[j] || {};
+            // same accessors the renderer uses — the fingerprint covers exactly
+            // what is visible on screen
+            var argsJson = '';
+            try { argsJson = JSON.stringify(tcArgs(tc)); } catch (_) {}
+            h = foldString(h, '\x06' + tcName(tc) + '\x07' + argsJson);
+          }
+        }
+      }
+      return h;
+    }
+
+    var pollInFlight = false;
+    timers.push(setInterval(function () {
+      if (dead || pollInFlight) return;
+      if (state.daemonDead) return; // auto-retry owns the recovery path
+      if (tabVisible === false) return; // hidden tab — no traffic, pushes cover the badge
+      if (!hasRpc()) return;
+      pollInFlight = true;
+      var finish = function () { pollInFlight = false; };
+      if (state.view === 'chat' && state.agent) {
+        var beforeChat = messagesFingerprint() + '#' + agentsFingerprint();
+        loadChain(state.agent, function () {
+          loadList(function () {
+            finish();
+            if (dead) return;
+            if (messagesFingerprint() + '#' + agentsFingerprint() !== beforeChat) {
+              updateBadgeAndStatus();
+              if (state.view === 'chat') render();
+            }
+          });
+        });
+      } else {
+        var beforeList = agentsFingerprint();
+        loadList(function () {
+          finish();
+          if (dead) return;
+          if (agentsFingerprint() !== beforeList) {
+            updateBadgeAndStatus();
+            if (state.view === 'list') render();
+          }
+        });
+      }
+    }, 500));
+
     // cleanup contract: returned function runs on unmount
     return function () {
       dead = true;

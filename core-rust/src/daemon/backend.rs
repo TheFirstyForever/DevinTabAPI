@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use super::manifest::BackendTarget;
 use super::router::Router;
@@ -48,7 +48,9 @@ async fn supervise(target: BackendTarget, router: Arc<Router>, mut stop_rx: watc
                 let pid = child.id().unwrap_or(0);
                 dlog!("[backend {tab}] spawned pid {pid}");
 
-                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                // One pipe per incarnation: its tap in-flight accounting
+                // must never leak across process restarts.
+                let (cmd_tx, cmd_rx) = super::router::backend_pipe();
                 router.set_backend_process(&tab, pid, cmd_tx);
 
                 spawn_stdin_writer(tab.clone(), cmd_rx, child.stdin.take().expect("stdin piped"));
@@ -131,10 +133,13 @@ fn spawn_backend(target: &BackendTarget) -> std::io::Result<Child> {
 }
 
 /// Owns the backend's stdin; writes NDJSON lines queued by the router.
-fn spawn_stdin_writer(tab: String, mut rx: mpsc::UnboundedReceiver<String>, mut stdin: ChildStdin) {
+/// Rpc and tap lines are written identically and in queue order — the
+/// delivery class only matters for the in-flight accounting, which the
+/// receiver side of the pipe maintains on recv.
+fn spawn_stdin_writer(tab: String, mut rx: super::router::BackendRx, mut stdin: ChildStdin) {
     tokio::spawn(async move {
-        while let Some(line) = rx.recv().await {
-            let mut bytes = line.into_bytes();
+        while let Some(item) = rx.recv().await {
+            let mut bytes = item.into_line().into_bytes();
             bytes.push(b'\n');
             if let Err(error) = stdin.write_all(&bytes).await {
                 dlog!("[backend {tab}] stdin write failed (process died?): {error}");

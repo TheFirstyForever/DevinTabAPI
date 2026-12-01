@@ -13,7 +13,7 @@ Devin Desktop renderer                    devin-tab-cli daemon               bac
 └─────────────────────┘     :8793      └──────────────────────────┘                └────────────────────┘
 ```
 
-- **One WS server**, fixed port **8793** on 127.0.0.1. If the port is occupied the daemon exits with a clear error (v0.1 — no port scanning).
+- **One WS server**, fixed port **8793** on 127.0.0.1. If the port is occupied the daemon exits with a clear error (v0.1 - no port scanning).
 - **One backend child process per installed tab** that declares `backend` in its `devin-tab.json`. Tabs without a backend simply have no rpc target.
 - Backends are spawned at daemon startup and restarted on crash with capped exponential backoff (1s → 2s → 4s → … → max 30s).
 - Multiple frontend connections (several Devin windows/sessions) are all served by the same daemon.
@@ -49,14 +49,14 @@ Manifest `devin-tab.json`:
 ## Message transport rules
 
 - WS side: each message is a single JSON text frame.
-- stdio side: **newline-delimited JSON** (NDJSON) — one complete JSON object per line, UTF-8, `\n` terminated.
+- stdio side: **newline-delimited JSON** (NDJSON) - one complete JSON object per line, UTF-8, `\n` terminated.
 - Backends MUST write nothing to stdout except protocol messages. All logging goes to **stderr** (daemon may capture/forward it to its own log).
 
 ## Envelope translation (the daemon's core job)
 
 The daemon is a **router**, not a proxy of raw frames: it strips/adds the routing envelope.
 
-### 1. invoke — frontend calls a backend method
+### 1. invoke - frontend calls a backend method
 
 Frontend → daemon:
 
@@ -91,7 +91,7 @@ Daemon-generated error codes:
 
 **Id uniqueness rule:** frontend ids are namespaced per-connection by the daemon. Internally the daemon MUST rewrite ids to a globally unique form (e.g. `c<conn>-fw-7`) before forwarding to a backend, and map them back on the response, so two frontends using the same ids never collide.
 
-### 2. subscribe / unsubscribe — frontend listens to a push channel
+### 2. subscribe / unsubscribe - frontend listens to a push channel
 
 ```json
 {"jsonrpc":"2.0","id":"fw-8","method":"subscribe","params":{"tab":"subagents-tab","channel":"subagents:update"}}
@@ -100,7 +100,7 @@ Daemon-generated error codes:
 
 `unsubscribe` with the same params shape. Subscriptions belong to the WS connection: when the connection drops, all its subscriptions die with it (auto-cleanup, no orphan state).
 
-### 3. push — backend streams events, daemon broadcasts
+### 3. push - backend streams events, daemon broadcasts
 
 Backend → daemon (notification, **no id**):
 
@@ -116,7 +116,7 @@ Daemon → every frontend connection subscribed to (`subagents-tab`, `subagents:
 
 The backend method name **is** the channel name. Frontends filter by `payload.sessionId` themselves (one backend serves all sessions).
 
-### 4. hello — daemon greets on connect
+### 4. hello - daemon greets on connect
 
 First message the daemon sends to a new WS connection:
 
@@ -134,7 +134,7 @@ A backend may emit as its first stdout line:
 {"jsonrpc":"2.0","method":"ready","params":{"name":"subagents-tab","version":"0.1.0"}}
 ```
 
-Daemon treats it as informational (marks backend ready). A backend that never sends it is still considered ready once it responds or pushes anything; the daemon must not block invokes waiting for `ready` — forwards them immediately.
+Daemon treats it as informational (marks backend ready). A backend that never sends it is still considered ready once it responds or pushes anything; the daemon must not block invokes waiting for `ready` - forwards them immediately.
 
 ## Frontend runtime requirements (`context.rpc`)
 
@@ -142,9 +142,9 @@ The JS side of the contract inside `runtime-inject.js`:
 
 - Lazy singleton WebSocket to `ws://127.0.0.1:8793`, created on first rpc use.
 - **Auto-reconnect** with backoff (500ms → 1s → 2s → … → max 10s), indefinite.
-- `invoke(method, params)` — per-tab call; the runtime knows its own tab id, so plugins call `invoke('subagents.list', {…})` and the runtime wraps it in the envelope. Returns a Promise keyed by unique request id (`fw-N` counter). Reject after 30s timeout or if socket is dead and the message can't even be queued.
+- `invoke(method, params)` - per-tab call; the runtime knows its own tab id, so plugins call `invoke('subagents.list', {…})` and the runtime wraps it in the envelope. Returns a Promise keyed by unique request id (`fw-N` counter). Reject after 30s timeout or if socket is dead and the message can't even be queued.
 - Messages sent **while disconnected** are queued and flushed on reconnect (invoke queue). Subscription registrations are remembered and **re-sent automatically after every reconnect** so pushes resume transparently.
-- `subscribe(channel, cb)` — registers callback, sends subscribe once connected, returns **unsubscribe function** that removes the callback and sends unsubscribe (if this was the last callback for the channel).
+- `subscribe(channel, cb)` - registers callback, sends subscribe once connected, returns **unsubscribe function** that removes the callback and sends unsubscribe (if this was the last callback for the channel).
 - Multiple callbacks per channel allowed.
 
 ## Backend implementation requirements
@@ -153,7 +153,7 @@ The JS side of the contract inside `runtime-inject.js`:
 - Write exactly one response line per request id. Event objects have no id and must never be answered.
 - Unknown event types must be ignored; backends opt in only to the daemon events they understand.
 - Notifications (pushes) may be written at any time, interleaved with responses.
-- Must tolerate the daemon dying — if stdin closes, exit promptly (daemon will respawn when it itself restarts).
+- Must tolerate the daemon dying - if stdin closes, exit promptly (daemon will respawn when it itself restarts).
 
 ## Versioning
 

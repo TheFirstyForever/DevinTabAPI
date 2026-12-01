@@ -3,15 +3,141 @@
 //! ever held across an `.await`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
+use super::dlog;
+
 /// Outbound text frames towards a frontend connection.
 pub type ConnTx = mpsc::UnboundedSender<String>;
-/// NDJSON lines towards a backend's stdin.
-pub type BackendTx = mpsc::UnboundedSender<String>;
+
+/// Maximum tap bytes one backend stdin queue may hold in flight before new
+/// tap events are dropped for that backend. Telemetry loss is deliberate
+/// here: a backend that stopped reading stdin must never blow up daemon
+/// memory. Invoke/RPC lines are NOT accounted and never dropped.
+///
+/// Sized with headroom over the per-call input cap (`ACP_TAP_MAX_BYTES` in
+/// ws.rs = 2 MiB), so one maximum-size batch always fits an empty queue,
+/// while a fully stuck backend can cost at most ~4 MiB of queued telemetry.
+pub const TAP_INFLIGHT_BUDGET_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+
+/// One NDJSON line queued for a backend's stdin, tagged by delivery class.
+pub enum BackendLine {
+    /// Invoke/RPC traffic — never dropped once accepted by the queue.
+    Rpc(String),
+    /// acp-tap telemetry — accounted in the per-backend in-flight byte
+    /// budget; new events are dropped when the backend falls behind.
+    Tap(String),
+}
+
+impl BackendLine {
+    /// The NDJSON payload regardless of delivery class.
+    pub fn into_line(self) -> String {
+        match self {
+            BackendLine::Rpc(line) | BackendLine::Tap(line) => line,
+        }
+    }
+}
+
+/// Result of attempting to queue one tap event for a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapOutcome {
+    /// The event is queued for the backend's stdin.
+    Accepted,
+    /// In-flight byte budget exhausted — the event was dropped, nothing queued.
+    Dropped,
+    /// The channel is closed (backend incarnation dead).
+    Closed,
+}
+
+/// Sender half of a backend stdin pipe. Clones share the same channel and
+/// the same in-flight tap byte accounting.
+#[derive(Clone)]
+pub struct BackendTx {
+    tx: mpsc::UnboundedSender<BackendLine>,
+    tap_in_flight: Arc<AtomicUsize>,
+    tap_budget: usize,
+}
+
+/// Receiver half of a backend stdin pipe; owned by the stdin writer task.
+pub struct BackendRx {
+    rx: mpsc::UnboundedReceiver<BackendLine>,
+    tap_in_flight: Arc<AtomicUsize>,
+}
+
+/// Create the stdin pipe for one backend incarnation with the production
+/// tap budget. A fresh pipe must be created per incarnation so the in-flight
+/// accounting never leaks across process restarts.
+pub fn backend_pipe() -> (BackendTx, BackendRx) {
+    backend_pipe_with_budget(TAP_INFLIGHT_BUDGET_BYTES)
+}
+
+/// Same as `backend_pipe` with an explicit tap budget — for tests.
+pub fn backend_pipe_with_budget(tap_budget: usize) -> (BackendTx, BackendRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let tap_in_flight = Arc::new(AtomicUsize::new(0));
+    (
+        BackendTx {
+            tx,
+            tap_in_flight: tap_in_flight.clone(),
+            tap_budget,
+        },
+        BackendRx { rx, tap_in_flight },
+    )
+}
+
+impl BackendTx {
+    /// Queue an invoke/RPC line. These are never dropped for backpressure
+    /// reasons; `Err(())` only means the backend incarnation is already dead.
+    pub fn send_rpc(&self, line: String) -> Result<(), ()> {
+        self.tx.send(BackendLine::Rpc(line)).map_err(|_| ())
+    }
+
+    /// Queue one tap event, or drop it when the backend is behind. Bytes are
+    /// accounted before the budget check (fetch-add first) so concurrent
+    /// senders can never collectively overshoot by more than one batch each.
+    pub fn send_tap(&self, line: String) -> TapOutcome {
+        let bytes = line.len();
+        let in_flight = self.tap_in_flight.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if in_flight > self.tap_budget {
+            self.tap_in_flight.fetch_sub(bytes, Ordering::Relaxed);
+            return TapOutcome::Dropped;
+        }
+        match self.tx.send(BackendLine::Tap(line)) {
+            Ok(()) => TapOutcome::Accepted,
+            Err(_) => {
+                self.tap_in_flight.fetch_sub(bytes, Ordering::Relaxed);
+                TapOutcome::Closed
+            }
+        }
+    }
+}
+
+impl BackendRx {
+    /// Receive the next queued line. Tap bytes leave the in-flight accounting
+    /// here: the queue no longer holds them, so the budget is released even
+    /// though the writer task briefly owns the string.
+    pub async fn recv(&mut self) -> Option<BackendLine> {
+        let item = self.rx.recv().await?;
+        if let BackendLine::Tap(line) = &item {
+            self.tap_in_flight.fetch_sub(line.len(), Ordering::Relaxed);
+        }
+        Some(item)
+    }
+
+    /// Non-blocking receive, same accounting as `recv`. Used in tests.
+    #[cfg(test)]
+    pub fn try_recv(&mut self) -> Result<BackendLine, mpsc::error::TryRecvError> {
+        let item = self.rx.try_recv()?;
+        if let BackendLine::Tap(line) = &item {
+            self.tap_in_flight.fetch_sub(line.len(), Ordering::Relaxed);
+        }
+        Ok(item)
+    }
+}
 
 pub struct PendingInvoke {
     pub conn_id: u64,
@@ -32,6 +158,9 @@ struct BackendSlot {
     pid: Option<u32>,
     supervisor_active: bool,
     stop_tx: Option<watch::Sender<bool>>,
+    /// True once an overflow drop was logged for the current incident;
+    /// cleared when a tap is accepted again, so recovery re-arms the log.
+    tap_overflow_logged: bool,
 }
 
 impl BackendSlot {
@@ -41,6 +170,7 @@ impl BackendSlot {
             pid: None,
             supervisor_active: false,
             stop_tx: None,
+            tap_overflow_logged: false,
         }
     }
 }
@@ -160,6 +290,9 @@ impl Router {
         if let Some(slot) = self.lock().backends.get_mut(tab) {
             slot.cmd_tx = Some(cmd_tx);
             slot.pid = Some(pid);
+            // A fresh incarnation starts with an empty queue and a fresh pipe —
+            // any overflow incident of the previous process is irrelevant.
+            slot.tap_overflow_logged = false;
         }
     }
 
@@ -259,20 +392,37 @@ impl Router {
         ids
     }
 
-    /// Queue a pre-serialized NDJSON line for every currently running backend.
-    /// Returns the number of backend stdin queues that accepted it. Crashed or
-    /// restarting backends have no `cmd_tx` and are skipped without buffering.
-    pub fn broadcast_to_backends(&self, message: String) -> usize {
-        let txs: Vec<BackendTx> = self
-            .lock()
-            .backends
-            .values()
-            .filter_map(|slot| slot.cmd_tx.clone())
-            .collect();
+    /// Queue one pre-serialized tap event line for every currently running
+    /// backend. Returns the number of backend stdin queues that accepted it.
+    ///
+    /// This path is telemetry-only (acp-tap): crashed or restarting backends
+    /// are skipped without buffering, and backends whose in-flight tap byte
+    /// budget is exhausted drop the event — losing telemetry is always better
+    /// than unbounded memory growth behind a stuck consumer. The overflow is
+    /// logged once per incident per backend and re-arms after the queue
+    /// drains enough to accept again. Invoke/RPC traffic never uses this path.
+    pub fn broadcast_tap(&self, line: String) -> usize {
+        // Sends into the unbounded channels are O(1) and non-blocking, so
+        // holding the lock across them is cheap — and it keeps the per-slot
+        // overflow flag consistent with the outcome of each send.
+        let mut state = self.lock();
         let mut sent = 0;
-        for tx in txs {
-            if tx.send(message.clone()).is_ok() {
-                sent += 1;
+        for (tab, slot) in state.backends.iter_mut() {
+            let Some(cmd_tx) = slot.cmd_tx.clone() else {
+                continue;
+            };
+            match cmd_tx.send_tap(line.clone()) {
+                TapOutcome::Accepted => {
+                    slot.tap_overflow_logged = false;
+                    sent += 1;
+                }
+                TapOutcome::Dropped => {
+                    if !slot.tap_overflow_logged {
+                        slot.tap_overflow_logged = true;
+                        dlog!("[router] backend '{tab}' is behind on acp-tap — dropping tap events until its stdin queue drains");
+                    }
+                }
+                TapOutcome::Closed => {} // incarnation died; same as skipped
             }
         }
         sent
@@ -349,5 +499,67 @@ fn id_as_string(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_within_budget_is_accepted_and_accounted() {
+        let (tx, _rx) = backend_pipe_with_budget(100);
+        assert_eq!(tx.send_tap("x".repeat(60)), TapOutcome::Accepted);
+        assert_eq!(tx.send_tap("x".repeat(40)), TapOutcome::Accepted, "exactly at budget must pass");
+    }
+
+    #[test]
+    fn tap_over_budget_is_dropped_not_queued() {
+        let (tx, mut rx) = backend_pipe_with_budget(100);
+        assert_eq!(tx.send_tap("x".repeat(60)), TapOutcome::Accepted);
+        assert_eq!(tx.send_tap("y".repeat(50)), TapOutcome::Dropped, "60+50 exceeds 100");
+        // The dropped batch left no residue: budget is exactly the first batch.
+        assert_eq!(tx.send_tap("z".repeat(40)), TapOutcome::Accepted);
+        // And only the two accepted lines were ever queued.
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tap_single_line_larger_than_budget_is_dropped() {
+        let (tx, _rx) = backend_pipe_with_budget(100);
+        assert_eq!(tx.send_tap("x".repeat(101)), TapOutcome::Dropped);
+    }
+
+    #[test]
+    fn draining_releases_budget() {
+        let (tx, mut rx) = backend_pipe_with_budget(100);
+        assert_eq!(tx.send_tap("x".repeat(90)), TapOutcome::Accepted);
+        assert_eq!(tx.send_tap("y".repeat(90)), TapOutcome::Dropped);
+        let item = rx.try_recv().expect("first batch queued");
+        assert_eq!(item.into_line().len(), 90);
+        assert_eq!(tx.send_tap("y".repeat(90)), TapOutcome::Accepted, "drained bytes must free budget");
+    }
+
+    #[test]
+    fn rpc_lines_ignore_tap_budget_entirely() {
+        let (tx, mut rx) = backend_pipe_with_budget(100);
+        assert_eq!(tx.send_tap("x".repeat(100)), TapOutcome::Accepted);
+        // Tap budget is now exhausted; rpc must still go through.
+        assert!(tx.send_rpc("rpc-line".to_string()).is_ok());
+        // Order across classes is preserved: tap first, rpc second.
+        assert_eq!(rx.try_recv().unwrap().into_line(), "x".repeat(100));
+        assert_eq!(rx.try_recv().unwrap().into_line(), "rpc-line");
+    }
+
+    #[test]
+    fn closed_channel_reports_closed_and_restores_accounting() {
+        let (tx, rx) = backend_pipe_with_budget(100);
+        assert_eq!(tx.send_tap("x".repeat(60)), TapOutcome::Accepted);
+        drop(rx); // backend incarnation died
+        assert_eq!(tx.send_tap("y".repeat(10)), TapOutcome::Closed);
+        // Closed sends must not leak the in-flight accounting.
+        assert_eq!(tx.tap_in_flight.load(Ordering::Relaxed), 60);
     }
 }
