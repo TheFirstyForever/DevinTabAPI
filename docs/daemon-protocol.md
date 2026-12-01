@@ -209,4 +209,10 @@ The response reports how many live backend stdin queues accepted the event:
 {"jsonrpc":"2.0","id":"fw-9","result":{"ok":true,"backends":1}}
 ```
 
-Invalid params (missing or non-array `frames`) are rejected with `-32602`.
+Invalid params (missing or non-array `frames`) are rejected with `-32602` and nothing is broadcast.
+
+**Input limits, enforced before anything is cloned or broadcast.** One call may carry at most **100 frames** and at most **2 MiB** of serialized `frames` JSON. Exceeding either limit is rejected with `-32602` (`too many frames in one call` / `frames payload too large`) - the same class as a malformed array - and the batch never reaches any backend. The client runtime batches at most 30 frames per flush, so both caps are abuse protection with wide headroom over the legitimate contract; since the tap is fire-and-forget telemetry, rejecting an abusive call outright is the correct outcome.
+
+**Per-backend in-flight budget.** Each backend stdin queue accounts undelivered tap bytes against a **4 MiB budget**. While a backend is over budget, new tap events are **dropped for that backend only**; the overflow is logged once per incident and re-arms once the queue drains enough to accept again. Invoke/RPC lines are never accounted against the budget and never dropped - only telemetry is sacrificial, so a backend that stops reading stdin cannot grow daemon memory without bound. A backend that drains its queue resumes receiving tap events automatically.
+
+**What `backends` counts.** The count in the response is the number of backend stdin queues that actually accepted the event: crashed/restarting backends (skipped, no buffering) and over-budget backends (dropped) are not included. A well-formed call may therefore legitimately return `{"ok":true,"backends":0}` - this is not an error.
