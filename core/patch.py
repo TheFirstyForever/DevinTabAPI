@@ -28,6 +28,7 @@ APPINIT_MENU = 'chunk-app-initial-B5_wt4rw.js'
 APPINIT_REG = 'chunk-app-initial-CDrYMU1w.js'
 APPINIT_PERSIST = 'chunk-app-initial-Dwto7_XB.js'
 EMBEDDED = 'chunk-EmbeddedSession-kA4_l85J.js'
+APPINIT_ACP = 'chunk-app-initial-QZ_RPPdq.js'
 
 # ===========================================================================
 # ANCHORS — exact strings from pristine client code (recon-validated).
@@ -234,12 +235,30 @@ UH_VISIBLE = dict(
 )
 
 
+# --- 16. ACP live-stream tap in the JSON-RPC transport class ------------------
+# STREAMING EPIC: class Np in the ACP chunk funnels EVERY incoming JSON-RPC
+# notification (incl. every live session/update) through the method
+# handleIncomingNotification(method, params, metadata). Method names are not
+# minified; the pristine reference build uses param names (e,t,n) — verified
+# count==1 in chunk-app-initial-QZ_RPPdq.js. The tap forwards method+params to
+# window.__dtaAcpTap (installed by the injected runtime) BEFORE any client
+# processing, fire-and-forget and short-circuit-safe. Patching the class body
+# covers all ACP connections of all sessions at once.
+ACP_TAP = dict(
+    file=APPINIT_ACP,
+    anchor='handleIncomingNotification(e,t,n){try{',
+    replacement='handleIncomingNotification(e,t,n){try{window.__dtaAcpTap&&window.__dtaAcpTap(e,t);',
+    marker='__dtaAcpTap',
+    label='QZ: ACP live tap in handleIncomingNotification',
+)
+
+
 def defined_patches():
     """Only patches whose anchors are filled in. KT replacement is dynamic."""
     KT_EXPOSE['replacement'] = kt_replacement()
     out = []
     for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER,
-              BV_LOAD, BV_SAVE, BV_ACTIVE, BV_CLOSED, UH_VISIBLE):
+              BV_LOAD, BV_SAVE, BV_ACTIVE, BV_CLOSED, UH_VISIBLE, ACP_TAP):
         if p['anchor'] and p['replacement']:
             out.append(p)
     return out
@@ -375,7 +394,7 @@ def inject_bundle(check_only=False):
 
 def restore():
     print('== RESTORE from .bak ==')
-    files = sorted({p['file'] for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER, BV_LOAD, BV_SAVE, BV_ACTIVE, BV_CLOSED, UH_VISIBLE)})
+    files = sorted({p['file'] for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER, BV_LOAD, BV_SAVE, BV_ACTIVE, BV_CLOSED, UH_VISIBLE, ACP_TAP)})
     restored, missing = [], []
     for f in files:
         path = os.path.join(ASSETS, f)
@@ -394,7 +413,7 @@ def restore():
 
 def status():
     print('== DevinTabAPI patch status ==')
-    for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER):
+    for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER, ACP_TAP):
         path = os.path.join(ASSETS, p['file'])
         if not os.path.exists(path):
             state = 'FILE MISSING'

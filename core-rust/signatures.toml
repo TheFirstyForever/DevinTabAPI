@@ -333,6 +333,32 @@ replacement_template = '''${v}.type===`new_tab`?`new_tab`:${v}.type.startsWith(`
 marker = '''startsWith\(`dta_`\)\?`dta:`'''
 enabled = true
 
+# --- 16. ACP live-stream tap ---------------------------------------------------
+# STREAMING EPIC: the JSON-RPC transport class Np in the ACP chunk funnels
+# EVERY incoming notification (including every live session/update) through
+# the class method handleIncomingNotification(method, params, metadata).
+# Method names of classes are property names — never minified; only the
+# three parameter identifiers are captured. The tap calls a global hook
+# BEFORE any processing; window.__dtaAcpTap is installed by the injected
+# runtime and forwards frames to the daemon. The hook is fire-and-forget
+# and guarded (short-circuit when undefined), so an unpatched runtime or a
+# throwing hook can never break the client. Patching the CLASS covers all
+# connections of all sessions at once — instances are created in other
+# chunks but share this class body.
+# Verified against the reference build: pattern count==1 in QZ_RPPdq.
+# NOTE: `onClientRequest(this.toClientRequest(` is NOT a valid anchor —
+# it appears twice (handleIncomingRequest AND handleIncomingNotification).
+
+[[rule]]
+id = "16_acp_live_tap"
+description = "ACP transport tap: forward every incoming JSON-RPC notification (method+params) to window.__dtaAcpTap before processing"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "handleIncomingNotification"
+pattern = '''handleIncomingNotification\((?P<m>[A-Za-z_$][A-Za-z0-9_$]{0,3}),(?P<p>[A-Za-z_$][A-Za-z0-9_$]{0,3}),(?P<meta>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\{try\{'''
+replacement_template = '''handleIncomingNotification(${m},${p},${meta}){try{window.__dtaAcpTap&&window.__dtaAcpTap(${m},${p});'''
+marker = '''__dtaAcpTap'''
+enabled = true
+
 # =============================================================================
 # VALIDATION & STABILITY NOTES
 # =============================================================================

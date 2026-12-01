@@ -149,7 +149,9 @@ The JS side of the contract inside `runtime-inject.js`:
 
 ## Backend implementation requirements
 
-- Read stdin line by line; each line is one request object; write exactly one response line per request id.
+- Read stdin line by line. A line is either a JSON-RPC request object or a daemon-originated event object with a `type` field.
+- Write exactly one response line per request id. Event objects have no id and must never be answered.
+- Unknown event types must be ignored; backends opt in only to the daemon events they understand.
 - Notifications (pushes) may be written at any time, interleaved with responses.
 - Must tolerate the daemon dying — if stdin closes, exit promptly (daemon will respawn when it itself restarts).
 
@@ -176,3 +178,35 @@ After install/toggle/uninstall the daemon broadcasts a JSON-RPC notification to 
 ```
 
 `action` is one of `install`, `update`, `reinstall`, `downgrade`, `enabled`, `disabled`, `uninstalled`.
+
+## Daemon-local ACP tap RPC (v0.1 extension)
+
+`acp.tap` is a daemon-local fanout method for live ACP `session/update` frames. It may be called directly on the daemon WebSocket:
+
+```json
+{"jsonrpc":"2.0","id":"fw-9","method":"acp.tap","params":{"frames":[{"method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"agent_message_chunk"}}}]}}
+```
+
+Because the frontend runtime wraps daemon-level calls uniformly, the same call may also arrive inside the `invoke` envelope with the namespace as the tab:
+
+```json
+{"jsonrpc":"2.0","id":"fw-9","method":"invoke","params":{"tab":"acp","method":"acp.tap","params":{"frames":[{"method":"session/update","params":{"sessionId":"abc"}}]}}}
+```
+
+`params.frames` must be an array. Its elements are opaque to the daemon: it validates only the outer array, never parses ACP payloads, never stores frames, and never replays them later.
+
+For every currently running backend the daemon writes one NDJSON event line to that backend's stdin:
+
+```json
+{"type":"acp-tap","frames":[{"method":"session/update","params":{"sessionId":"abc"}}]}
+```
+
+This is a daemon-originated event, not a JSON-RPC request: it has no id and must not be answered. Backends that do not implement ACP tapping ignore the `acp-tap` type. Crashed or restarting backends are skipped; there is no buffering or catch-up delivery.
+
+The response reports how many live backend stdin queues accepted the event:
+
+```json
+{"jsonrpc":"2.0","id":"fw-9","result":{"ok":true,"backends":1}}
+```
+
+Invalid params (missing or non-array `frames`) are rejected with `-32602`.

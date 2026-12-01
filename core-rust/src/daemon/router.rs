@@ -259,6 +259,25 @@ impl Router {
         ids
     }
 
+    /// Queue a pre-serialized NDJSON line for every currently running backend.
+    /// Returns the number of backend stdin queues that accepted it. Crashed or
+    /// restarting backends have no `cmd_tx` and are skipped without buffering.
+    pub fn broadcast_to_backends(&self, message: String) -> usize {
+        let txs: Vec<BackendTx> = self
+            .lock()
+            .backends
+            .values()
+            .filter_map(|slot| slot.cmd_tx.clone())
+            .collect();
+        let mut sent = 0;
+        for tx in txs {
+            if tx.send(message.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
     // ---- invokes -----------------------------------------------------
 
     /// Begin routing an invoke: validate the backend, rewrite the id to the

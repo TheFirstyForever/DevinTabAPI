@@ -93,9 +93,9 @@ fn handle_frontend_message(conn_id: u64, text: &str, router: &Arc<Router>) {
     };
     let id = obj.get("id").cloned();
 
-    if workshop::is_workshop_method(method) {
+    if is_daemon_local_method(method) {
         if let Some(id) = id {
-            workshop::handle_rpc(conn_id, id, method, obj.get("params"), router);
+            handle_daemon_local(conn_id, id, method, obj.get("params"), router);
         }
         return;
     }
@@ -120,6 +120,46 @@ fn handle_frontend_message(conn_id: u64, text: &str, router: &Arc<Router>) {
     }
 }
 
+fn is_daemon_local_method(method: &str) -> bool {
+    workshop::is_workshop_method(method) || method == "acp.tap"
+}
+
+fn handle_daemon_local(conn_id: u64, id: Value, method: &str, params: Option<&Value>, router: &Arc<Router>) {
+    if method == "acp.tap" {
+        handle_acp_tap(conn_id, id, params, router);
+    } else {
+        workshop::handle_rpc(conn_id, id, method, params, router);
+    }
+}
+
+/// Daemon-local live ACP tap: validate only the outer `frames` array and fan it
+/// out verbatim to every running backend. Individual frames stay opaque — the
+/// daemon is a router, not an ACP parser, and must not retain streaming state.
+fn handle_acp_tap(conn_id: u64, id: Value, params: Option<&Value>, router: &Arc<Router>) {
+    let invalid = || {
+        router.send_to_conn(conn_id, error_message(&id, -32602, "invalid params: missing frames array"));
+    };
+
+    let Some(frames) = params.and_then(|p| p.get("frames")).cloned() else {
+        return invalid();
+    };
+    if !frames.is_array() {
+        return invalid();
+    }
+
+    let event = json!({
+        "type": "acp-tap",
+        "frames": frames,
+    });
+    let backends = router.broadcast_to_backends(event.to_string());
+    let response = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "ok": true, "backends": backends }
+    });
+    router.send_to_conn(conn_id, response.to_string());
+}
+
 fn handle_invoke(conn_id: u64, id: Value, params: Option<&Value>, router: &Arc<Router>) {
     let invalid = |field: &str| {
         router.send_to_conn(conn_id, error_message(&id, -32602, &format!("invalid params: missing {field}")));
@@ -133,11 +173,12 @@ fn handle_invoke(conn_id: u64, id: Value, params: Option<&Value>, router: &Arc<R
     };
     let inner_params = params.and_then(|p| p.get("params")).cloned();
 
-    // Daemon-local methods (workshop.*, plugins.listDynamic) also arrive inside the
-    // invoke envelope — frontends wrap every call uniformly. Dispatch them here instead
-    // of routing to a backend slot that does not exist for the namespace tab.
-    if workshop::is_workshop_method(backend_method) {
-        workshop::handle_rpc(conn_id, id, backend_method, inner_params.as_ref(), router);
+    // Daemon-local methods (workshop.*, plugins.listDynamic, acp.tap) also arrive
+    // inside the invoke envelope — frontends wrap every call uniformly. Dispatch
+    // them here instead of routing to a backend slot that does not exist for the
+    // namespace tab.
+    if is_daemon_local_method(backend_method) {
+        handle_daemon_local(conn_id, id, backend_method, inner_params.as_ref(), router);
         return;
     }
 
@@ -205,4 +246,105 @@ fn handle_subscription(conn_id: u64, id: Value, params: Option<&Value>, subscrib
         "result": { "ok": true }
     });
     router.send_to_conn(conn_id, response.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn router_with_backends(
+        tabs: &[&str],
+    ) -> (
+        Arc<Router>,
+        u64,
+        mpsc::UnboundedReceiver<String>,
+        Vec<mpsc::UnboundedReceiver<String>>,
+    ) {
+        let tab_ids: Vec<String> = tabs.iter().map(|tab| (*tab).to_string()).collect();
+        let router = Arc::new(Router::new(&tab_ids));
+        let mut backend_rxs = Vec::new();
+        for (index, tab) in tab_ids.iter().enumerate() {
+            let (backend_tx, backend_rx) = mpsc::unbounded_channel();
+            router.set_backend_process(tab, 100u32 + index as u32, backend_tx);
+            backend_rxs.push(backend_rx);
+        }
+        let (conn_tx, conn_rx) = mpsc::unbounded_channel();
+        let conn_id = router.add_connection(conn_tx);
+        (router, conn_id, conn_rx, backend_rxs)
+    }
+
+    fn recv_json(rx: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        let line = rx.try_recv().expect("expected a queued protocol line");
+        serde_json::from_str(&line).expect("protocol line must be valid JSON")
+    }
+
+    #[test]
+    fn acp_tap_broadcasts_opaque_frames_to_every_backend() {
+        let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a", "tab-b"]);
+        let frames = json!([
+            {"method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"agent_message_chunk"}}},
+            {"method":"session/update","params":{"sessionId":"def","opaque":[1,2,3]}}
+        ]);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "fw-9",
+            "method": "acp.tap",
+            "params": { "frames": frames.clone() }
+        })
+        .to_string();
+
+        handle_frontend_message(conn_id, &request, &router);
+
+        for backend_rx in &mut backend_rxs {
+            let event = recv_json(backend_rx);
+            assert_eq!(event, json!({ "type": "acp-tap", "frames": frames.clone() }));
+        }
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["id"], json!("fw-9"));
+        assert_eq!(response["result"], json!({ "ok": true, "backends": 2 }));
+    }
+
+    #[test]
+    fn acp_tap_inside_invoke_envelope_stays_daemon_local() {
+        let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a"]);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "fw-10",
+            "method": "invoke",
+            "params": {
+                "tab": "acp",
+                "method": "acp.tap",
+                "params": { "frames": [] }
+            }
+        })
+        .to_string();
+
+        handle_frontend_message(conn_id, &request, &router);
+
+        let event = recv_json(&mut backend_rxs[0]);
+        assert_eq!(event, json!({ "type": "acp-tap", "frames": [] }));
+        let response = recv_json(&mut conn_rx);
+        assert_eq!(response["result"], json!({ "ok": true, "backends": 1 }));
+    }
+
+    #[test]
+    fn acp_tap_rejects_missing_or_non_array_frames_without_broadcast() {
+        for params in [json!({}), json!({ "frames": { "not": "an array" } })] {
+            let (router, conn_id, mut conn_rx, mut backend_rxs) = router_with_backends(&["tab-a"]);
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": "fw-11",
+                "method": "acp.tap",
+                "params": params,
+            })
+            .to_string();
+
+            handle_frontend_message(conn_id, &request, &router);
+
+            assert!(backend_rxs[0].try_recv().is_err(), "invalid params must not reach backends");
+            let response = recv_json(&mut conn_rx);
+            assert_eq!(response["error"]["code"], json!(-32602));
+        }
+    }
 }

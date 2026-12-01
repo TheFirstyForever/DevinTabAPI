@@ -59,6 +59,55 @@
   }
 
   // ---------------------------------------------------------------------------
+  // ACP live tap — runtime piece of .devin/acp-tap-spec.md
+  // The patched client bundle calls window.__dtaAcpTap(method, params) for every
+  // incoming JSON-RPC notification. Install the hook before the transport init
+  // below so early frames are never dropped just because the runtime is still
+  // evaluating; the actual send helper is a hoisted function from the daemon-rpc
+  // section and timers cannot fire before this module finishes executing.
+  // ---------------------------------------------------------------------------
+
+  var ACP_TAP_FLUSH_MS = 100;
+  var ACP_TAP_MAX_FRAMES = 30;
+  var acpTapFrames = [];
+  var acpTapTimer = null;
+
+  function acpTapReset() {
+    acpTapFrames = [];
+    if (acpTapTimer !== null) {
+      clearTimeout(acpTapTimer);
+      acpTapTimer = null;
+    }
+  }
+
+  function acpTapFlush() {
+    if (acpTapTimer !== null) {
+      clearTimeout(acpTapTimer);
+      acpTapTimer = null;
+    }
+    if (!acpTapFrames.length) return;
+    var frames = acpTapFrames;
+    acpTapFrames = [];
+    try {
+      daemonInvokeFireAndForget('acp.tap', { frames: frames });
+    } catch (_) {}
+  }
+
+  window.__dtaAcpTap = function (method, params) {
+    try {
+      if (method !== 'session/update') return;
+      acpTapFrames.push({ method: method, params: params });
+      if (acpTapFrames.length >= ACP_TAP_MAX_FRAMES) {
+        acpTapFlush();
+      } else if (acpTapTimer === null) {
+        acpTapTimer = setTimeout(function () {
+          try { acpTapFlush(); } catch (_) {}
+        }, ACP_TAP_FLUSH_MS);
+      }
+    } catch (_) {}
+  };
+
+  // ---------------------------------------------------------------------------
   // rpc — frontend side of docs/daemon-protocol.md
   // Lazy singleton WebSocket to ws://127.0.0.1:8793, indefinite reconnect with
   // backoff 500ms -> 10s, invoke queue while disconnected, subscriptions
@@ -203,6 +252,9 @@
           try { p.reject(new Error('rpc connection lost')); } catch (_) {}
         }
       }
+      // ACP live frames are strictly ephemeral: never carry a partial batch
+      // across a reconnect. The next frame after reconnect starts a fresh batch.
+      try { acpTapReset(); } catch (_) {}
       rpcScheduleReconnect(st);
     };
 
@@ -316,6 +368,29 @@
   function daemonInvoke(method, params) {
     var st = getRpcState();
     return rpcInvoke(st, daemonNamespace(method), method, params);
+  }
+
+  // Fire-and-forget daemon invoke: same invoke envelope as daemonInvoke, but no
+  // pending entry, callback or retry queue. The daemon still gets an id because
+  // the invoke dispatcher requires one; its response is simply ignored as an
+  // unknown pending id. Used only for high-frequency telemetry-style traffic
+  // where replaying stale frames after a reconnect would be worse than dropping.
+  function daemonInvokeFireAndForget(method, params) {
+    var st = getRpcState();
+    if (!st.ws || st.ws.readyState !== 1) return false;
+    var id = 'fw-' + (++st.counter);
+    var str = null;
+    try {
+      str = JSON.stringify({
+        jsonrpc: '2.0',
+        id: id,
+        method: 'invoke',
+        params: { tab: daemonNamespace(method), method: method, params: params },
+      });
+    } catch (_) {
+      return false;
+    }
+    return rpcSend(st, str);
   }
 
   function daemonSubscribe(tab, channel, cb) {
