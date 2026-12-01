@@ -4,7 +4,11 @@
 mod backend;
 mod manifest;
 mod router;
+mod workshop;
 mod ws;
+
+/// Sidecar marker meaning a plugin is disabled. The author manifest is never mutated.
+pub(crate) const DISABLED_MARKER_FILE: &str = "disabled.marker";
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,7 +71,16 @@ async fn async_main() -> Result<()> {
     let tabs_dir = tabs_dir();
     dlog!("[daemon] starting, tabs dir: {}", tabs_dir.display());
 
-    let targets = manifest::scan(&tabs_dir);
+    let targets: Vec<_> = manifest::scan(&tabs_dir)
+        .into_iter()
+        .filter(|target| {
+            let disabled = target.workdir.join(DISABLED_MARKER_FILE).is_file();
+            if disabled {
+                dlog!("[daemon] backend '{}' disabled by sidecar marker — not spawning", target.id);
+            }
+            !disabled
+        })
+        .collect();
     if targets.is_empty() {
         dlog!("[daemon] no backends found — running with zero tabs");
     }
@@ -83,7 +96,8 @@ async fn async_main() -> Result<()> {
     dlog!("[ws] listening on ws://{}", ws::BIND_ADDR);
 
     for target in targets {
-        tokio::spawn(backend::supervise(target, router.clone()));
+        // Slots were just created empty above, so the first start always succeeds.
+        backend::start_supervisor(target, router.clone());
     }
 
     // Accept loop forever.
@@ -102,7 +116,7 @@ async fn async_main() -> Result<()> {
 
 /// The tabs directory: `~/.devin/tabs`, overridable with DEVIN_TABS_DIR
 /// (used by the integration tests so they don't touch the real home).
-fn tabs_dir() -> PathBuf {
+pub(crate) fn tabs_dir() -> PathBuf {
     if let Some(override_dir) = std::env::var_os("DEVIN_TABS_DIR") {
         return PathBuf::from(override_dir);
     }

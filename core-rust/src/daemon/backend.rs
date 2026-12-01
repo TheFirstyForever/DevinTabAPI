@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::manifest::BackendTarget;
 use super::router::Router;
@@ -21,12 +21,27 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// the crash loop detector only punishes rapid crashers.
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
 
-/// Never returns: supervision is forever.
-pub async fn supervise(target: BackendTarget, router: Arc<Router>) {
+/// Start one supervisor for a backend unless another supervisor for the same
+/// tab is still active or stopping. Returns false in that race case.
+pub fn start_supervisor(target: BackendTarget, router: Arc<Router>) -> bool {
+    let Some(stop_rx) = router.prepare_backend_start(&target.id) else {
+        return false;
+    };
+    tokio::spawn(supervise(target, router, stop_rx));
+    true
+}
+
+/// Supervision loop: restart on crash, but exit cleanly when the router asks
+/// us to stop (workshop toggle/uninstall). The stop watch also interrupts
+/// crash-backoff sleep, so stop requests do not wait up to 30 seconds.
+async fn supervise(target: BackendTarget, router: Arc<Router>, mut stop_rx: watch::Receiver<bool>) {
     let tab = target.id.clone();
     let mut backoff = BACKOFF_START;
 
     loop {
+        if *stop_rx.borrow() {
+            break;
+        }
         let started = Instant::now();
         match spawn_backend(&target) {
             Ok(mut child) => {
@@ -34,17 +49,40 @@ pub async fn supervise(target: BackendTarget, router: Arc<Router>) {
                 dlog!("[backend {tab}] spawned pid {pid}");
 
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-                router.set_backend_cmd(&tab, cmd_tx);
+                router.set_backend_process(&tab, pid, cmd_tx);
 
                 spawn_stdin_writer(tab.clone(), cmd_rx, child.stdin.take().expect("stdin piped"));
                 spawn_stdout_reader(tab.clone(), child.stdout.take().expect("stdout piped"), router.clone());
                 spawn_stderr_forwarder(tab.clone(), child.stderr.take().expect("stderr piped"));
 
-                match child.wait().await {
-                    Ok(status) => dlog!("[backend {tab}] exited with {status}"),
-                    Err(error) => dlog!("[backend {tab}] wait failed: {error}"),
+                let mut stopped_by_request = false;
+                tokio::select! {
+                    wait_result = child.wait() => {
+                        match wait_result {
+                            Ok(status) => dlog!("[backend {tab}] exited with {status}"),
+                            Err(error) => dlog!("[backend {tab}] wait failed: {error}"),
+                        }
+                    }
+                    changed = stop_rx.changed() => {
+                        stopped_by_request = true;
+                        if changed.is_err() {
+                            dlog!("[backend {tab}] stop channel closed, shutting down");
+                        } else {
+                            dlog!("[backend {tab}] stop requested, killing pid {pid}");
+                        }
+                        if let Err(error) = child.kill().await {
+                            dlog!("[backend {tab}] kill failed (already dead?): {error}");
+                        }
+                        match child.wait().await {
+                            Ok(status) => dlog!("[backend {tab}] stopped with {status}"),
+                            Err(error) => dlog!("[backend {tab}] wait after kill failed: {error}"),
+                        }
+                    }
                 }
-                router.clear_backend_cmd(&tab);
+                router.clear_backend_process(&tab, pid);
+                if stopped_by_request {
+                    break;
+                }
             }
             Err(error) => {
                 dlog!("[backend {tab}] spawn failed: {error}");
@@ -55,9 +93,21 @@ pub async fn supervise(target: BackendTarget, router: Arc<Router>) {
             backoff = BACKOFF_START;
         }
         dlog!("[backend {tab}] restarting in {}s", backoff.as_secs_f64());
-        tokio::time::sleep(backoff).await;
+        let stop_during_backoff = tokio::select! {
+            _ = tokio::time::sleep(backoff) => false,
+            changed = stop_rx.changed() => {
+                let _ = changed;
+                true
+            }
+        };
+        if stop_during_backoff || *stop_rx.borrow() {
+            break;
+        }
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
+
+    router.mark_backend_supervisor_stopped(&tab);
+    dlog!("[backend {tab}] supervisor stopped");
 }
 
 fn spawn_backend(target: &BackendTarget) -> std::io::Result<Child> {

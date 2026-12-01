@@ -156,3 +156,23 @@ The JS side of the contract inside `runtime-inject.js`:
 ## Versioning
 
 `"version":"0.1"` in hello. Breaking changes bump the minor. Frontends should tolerate unknown fields everywhere (forward-compatible JSON).
+
+## Daemon-local workshop RPC (v0.1 extension)
+
+Trusted tab frontends may also call these methods directly on the daemon WebSocket (not through the `invoke` envelope):
+
+- `workshop.listInstalled` → array of `{id,name,version,enabled,backend:{configured,running,pid?}}`.
+- `workshop.install` with `{repo,releaseUrl}` → downloads a zip release, validates `devin-tab.json` (`id` and `entry` required; `backend` optional), extracts it into `~/.devin/tabs/<id>/`, starts its backend when present, and returns `{ok,id,action,version,previousVersion,enabled,backend}`. Existing installations are replaced after version comparison (`update`, `reinstall`, or `downgrade`); failed backend startup rolls the installation back.
+- `workshop.toggle` with `{id,enabled}` → stops/starts the backend without a daemon restart.
+- `workshop.uninstall` with `{id}` → fully stops the backend first, then deletes the tab directory.
+- `plugins.listDynamic` → array of `{id,entry_code,manifest}` for every enabled tab; `entry_code` is the current contents of the manifest's `entry` file.
+
+Enabled state is stored as a sidecar file `disabled.marker` in the tab directory. Presence means disabled; absence means enabled. The daemon never mutates the plugin author's `devin-tab.json` for this flag.
+
+After install/toggle/uninstall the daemon broadcasts a JSON-RPC notification to every connected frontend:
+
+```json
+{"jsonrpc":"2.0","method":"plugins:changed","params":{"action":"enabled","id":"subagents-tab"}}
+```
+
+`action` is one of `install`, `update`, `reinstall`, `downgrade`, `enabled`, `disabled`, `uninstalled`.

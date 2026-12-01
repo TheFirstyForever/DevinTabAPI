@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::router::{InvokeRoute, Router};
-use super::{dlog, error_message};
+use super::{dlog, error_message, workshop};
 
 pub const BIND_ADDR: &str = "127.0.0.1:8793";
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,6 +93,13 @@ fn handle_frontend_message(conn_id: u64, text: &str, router: &Arc<Router>) {
     };
     let id = obj.get("id").cloned();
 
+    if workshop::is_workshop_method(method) {
+        if let Some(id) = id {
+            workshop::handle_rpc(conn_id, id, method, obj.get("params"), router);
+        }
+        return;
+    }
+
     match method {
         "invoke" => {
             // An invoke without id can never receive its response — pointless.
@@ -125,6 +132,14 @@ fn handle_invoke(conn_id: u64, id: Value, params: Option<&Value>, router: &Arc<R
         return invalid("method");
     };
     let inner_params = params.and_then(|p| p.get("params")).cloned();
+
+    // Daemon-local methods (workshop.*, plugins.listDynamic) also arrive inside the
+    // invoke envelope — frontends wrap every call uniformly. Dispatch them here instead
+    // of routing to a backend slot that does not exist for the namespace tab.
+    if workshop::is_workshop_method(backend_method) {
+        workshop::handle_rpc(conn_id, id, backend_method, inner_params.as_ref(), router);
+        return;
+    }
 
     match router.begin_invoke(conn_id, &id, tab) {
         InvokeRoute::UnknownBackend => {

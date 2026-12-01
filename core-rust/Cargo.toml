@@ -11,6 +11,10 @@ unused_dependencies = "allow"
 name = "devin-tab-cli"
 path = "src/main.rs"
 
+[[bin]]
+name = "DevinTab"
+path = "src/bin/devin-tab.rs"
+
 [dependencies]
 clap = { version = "~4.5", features = ["derive"] }
 regex = "~1.11"
@@ -30,3 +34,9 @@ futures-util = "~0.3"
 tokio-tungstenite = "=0.26.0"
 # Resolution pin only (not used directly): forces the rand-0.8 line described above.
 tungstenite = "=0.26.0"
+tray-icon = "0.27.0"
+tao = "0.38.0"
+notify = "9.0.0"
+winreg = "0.56.0"
+zip = "9.9.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json"] }

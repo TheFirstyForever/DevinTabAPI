@@ -7,6 +7,17 @@ mod locate;
 mod patcher;
 mod signatures;
 
+// Tray application modules. These are compiled into the DevinTab.exe binary
+// (src/bin/devin-tab.rs) through #[path] includes of the same files; they are
+// declared here as well so `cargo check`/`cargo build` on the CLI crate
+// type-checks them too.
+#[allow(dead_code)]
+mod autostart;
+#[allow(dead_code)]
+mod tray;
+#[allow(dead_code)]
+mod watcher;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use regex::Regex;

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Outbound text frames towards a frontend connection.
 pub type ConnTx = mpsc::UnboundedSender<String>;
@@ -29,6 +29,31 @@ pub enum InvokeRoute {
 
 struct BackendSlot {
     cmd_tx: Option<BackendTx>,
+    pid: Option<u32>,
+    supervisor_active: bool,
+    stop_tx: Option<watch::Sender<bool>>,
+}
+
+impl BackendSlot {
+    fn new() -> Self {
+        Self {
+            cmd_tx: None,
+            pid: None,
+            supervisor_active: false,
+            stop_tx: None,
+        }
+    }
+}
+
+/// Point-in-time backend process state exposed to daemon-local RPC methods.
+#[derive(Clone, Debug)]
+pub struct BackendStatus {
+    /// A child process is currently owned by the supervisor.
+    pub running: bool,
+    /// OS process id while running.
+    pub pid: Option<u32>,
+    /// Supervisor task exists (including crash-backoff periods).
+    pub supervisor_active: bool,
 }
 
 #[derive(Default)]
@@ -50,7 +75,7 @@ impl Router {
     pub fn new(configured_tab_ids: &[String]) -> Self {
         let mut backends = HashMap::new();
         for id in configured_tab_ids {
-            backends.insert(id.clone(), BackendSlot { cmd_tx: None });
+            backends.insert(id.clone(), BackendSlot::new());
         }
         Self {
             state: Mutex::new(RouterState {
@@ -99,21 +124,126 @@ impl Router {
         }
     }
 
+    /// Queue a pre-serialized JSON text frame for every connected frontend.
+    /// Returns the number of connection queues that accepted it.
+    pub fn broadcast(&self, message: String) -> usize {
+        let txs: Vec<ConnTx> = self.lock().connections.values().cloned().collect();
+        let mut sent = 0;
+        for tx in txs {
+            if tx.send(message.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
     // ---- backends ----------------------------------------------------
 
-    /// Mark a backend incarnation alive by installing its stdin channel.
-    pub fn set_backend_cmd(&self, tab: &str, cmd_tx: BackendTx) {
+    /// Reserve the backend slot for one new supervisor and return its stop
+    /// channel. `None` means another supervisor is still active/stopping.
+    pub fn prepare_backend_start(&self, tab: &str) -> Option<watch::Receiver<bool>> {
+        let mut state = self.lock();
+        let slot = state.backends.entry(tab.to_string()).or_insert_with(BackendSlot::new);
+        if slot.supervisor_active {
+            return None;
+        }
+        let (stop_tx, stop_rx) = watch::channel(false);
+        slot.stop_tx = Some(stop_tx);
+        slot.supervisor_active = true;
+        slot.cmd_tx = None;
+        slot.pid = None;
+        Some(stop_rx)
+    }
+
+    /// Mark a backend incarnation alive by installing its stdin channel and pid.
+    pub fn set_backend_process(&self, tab: &str, pid: u32, cmd_tx: BackendTx) {
         if let Some(slot) = self.lock().backends.get_mut(tab) {
             slot.cmd_tx = Some(cmd_tx);
+            slot.pid = Some(pid);
         }
     }
 
-    /// Mark the backend dead. Only ever called by its single supervisor
-    /// task, so there is no incarnation race.
-    pub fn clear_backend_cmd(&self, tab: &str) {
+    /// Mark one backend incarnation dead. The pid guard prevents an old
+    /// supervisor from erasing state of a newer incarnation.
+    pub fn clear_backend_process(&self, tab: &str, pid: u32) {
+        if let Some(slot) = self.lock().backends.get_mut(tab) {
+            if slot.pid == Some(pid) {
+                slot.cmd_tx = None;
+                slot.pid = None;
+            }
+        }
+    }
+
+    /// Ask the active supervisor to kill the child and exit. Returns false
+    /// when no active supervisor control exists.
+    pub fn request_backend_stop(&self, tab: &str) -> bool {
+        let stop_tx = self
+            .lock()
+            .backends
+            .get(tab)
+            .and_then(|slot| slot.stop_tx.clone());
+        stop_tx.map(|tx| tx.send(true).is_ok()).unwrap_or(false)
+    }
+
+    /// Mark the supervisor task itself finished. Called exactly once by that task.
+    pub fn mark_backend_supervisor_stopped(&self, tab: &str) {
         if let Some(slot) = self.lock().backends.get_mut(tab) {
             slot.cmd_tx = None;
+            slot.pid = None;
+            slot.supervisor_active = false;
+            slot.stop_tx = None;
         }
+    }
+
+    /// Remove a backend slot after its supervisor has fully stopped.
+    /// Returns false when removal would race a live/stopping supervisor.
+    pub fn remove_backend_slot(&self, tab: &str) -> bool {
+        let mut state = self.lock();
+        let can_remove = state
+            .backends
+            .get(tab)
+            .map(|slot| !slot.supervisor_active && slot.cmd_tx.is_none())
+            .unwrap_or(true);
+        if can_remove {
+            state.backends.remove(tab);
+        }
+        can_remove
+    }
+
+    /// Status of one backend slot; absent means no configured/known backend.
+    pub fn backend_status(&self, tab: &str) -> BackendStatus {
+        let state = self.lock();
+        state
+            .backends
+            .get(tab)
+            .map(|slot| BackendStatus {
+                running: slot.cmd_tx.is_some() && slot.pid.is_some(),
+                pid: slot.pid,
+                supervisor_active: slot.supervisor_active,
+            })
+            .unwrap_or(BackendStatus {
+                running: false,
+                pid: None,
+                supervisor_active: false,
+            })
+    }
+
+    /// Snapshot of all known backend slots keyed by tab id.
+    pub fn backend_statuses(&self) -> HashMap<String, BackendStatus> {
+        self.lock()
+            .backends
+            .iter()
+            .map(|(tab, slot)| {
+                (
+                    tab.clone(),
+                    BackendStatus {
+                        running: slot.cmd_tx.is_some() && slot.pid.is_some(),
+                        pid: slot.pid,
+                        supervisor_active: slot.supervisor_active,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Tab ids with a currently running backend process (for hello).
@@ -122,7 +252,7 @@ impl Router {
         let mut ids: Vec<String> = state
             .backends
             .iter()
-            .filter(|(_, slot)| slot.cmd_tx.is_some())
+            .filter(|(_, slot)| slot.cmd_tx.is_some() && slot.pid.is_some())
             .map(|(id, _)| id.clone())
             .collect();
         ids.sort();
