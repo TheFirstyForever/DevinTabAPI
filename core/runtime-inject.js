@@ -1714,7 +1714,11 @@
       var backend = r.backend;
       var bstatus = null;
       if (typeof backend === 'string') bstatus = backend;
-      else if (backend && typeof backend === 'object') bstatus = backend.status || backend.state || null;
+      else if (backend && typeof backend === 'object') {
+        if (backend.configured === false) bstatus = 'not configured';
+        else if (typeof backend.running === 'boolean') bstatus = backend.running ? 'running' : 'stopped';
+        else bstatus = backend.status || backend.state || null;
+      }
       else if (r.backendStatus != null) bstatus = r.backendStatus;
       else if (r.backend_status != null) bstatus = r.backend_status;
       else if (r.status != null) bstatus = r.status;

@@ -504,7 +504,7 @@ pub fn run() {
     let open_tabs_item = MenuItem::new("Open Tabs Directory", true, None);
     let restore_item = MenuItem::new("Restore Original Client (Unpatch)", true, None);
     let autostart_item = CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None);
-    let restart_item = MenuItem::new("Restart Daemon && Backends", true, None);
+    let restart_item = MenuItem::new("Restart Backends", true, None);
     let exit_item = MenuItem::new("Exit", true, None);
 
     let menu = Menu::new();

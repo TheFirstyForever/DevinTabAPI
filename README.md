@@ -4,9 +4,10 @@
 
 A plugin platform that adds a custom-tab extension system to the Devin Desktop Electron client. It consists of:
 
+- **`DevinTab.exe`** — a zero-config system-tray application for end users: patches the client on first run, hosts the daemon, watches for client updates and silently re-applies the patch, and updates its own patch signatures over the air. This is the recommended way to use the platform;
 - **`core/patch.py`** — a Python patcher that rewrites 15 precise points inside the client's webpack bundle and injects a runtime bridge;
-- **`core/runtime-inject.js`** — the injected ES5 runtime bridge (~46 KB, zero dependencies) that creates `window.DevinTabAPI` and renders plugin tabs inside the client's own tab strip;
-- **`core-rust/`** — a Rust crate producing `devin-tab-cli`, a single binary that can apply/verify/restore the patches (regex-signature engine, byte-identical to the Python patcher) and run the **daemon**: a WebSocket router that connects tab frontends to per-tab backend processes written in any language;
+- **`core/runtime-inject.js`** — the injected ES5 runtime bridge (~46 KB, zero dependencies) that creates `window.DevinTabAPI` and renders plugin tabs inside the client's own tab strip — including the built-in **Tabs Workshop** system tab for installing and managing plugins without restarting the client;
+- **`core-rust/`** — a Rust crate producing two binaries: `DevinTab.exe` (the tray app) and `devin-tab-cli`, a developer binary that can apply/verify/restore the patches (regex-signature engine, byte-identical to the Python patcher) and run the **daemon** standalone: a WebSocket router that connects tab frontends to per-tab backend processes written in any language;
 - **`docs/daemon-protocol.md`** — the wire protocol specification (single source of truth);
 - **`devin-tab-api.d.ts`** — TypeScript ambient declarations for the whole SDK;
 - **`examples/hello-world-tab/`** — a minimal working plugin.
@@ -65,9 +66,17 @@ Devin Desktop has **no extension API**. The session view offers a fixed set of b
 
 ## Quick start
 
-### 1. Patch the client
+### The zero-config way: DevinTab.exe (recommended for users)
 
-The recommended path is the Rust CLI — a single self-contained binary, no runtime dependencies. Build it once (see *Building the Rust CLI* below) or grab a release binary, then:
+1. Download **`DevinTab.exe`** from the [latest release](../../releases) and run it. No installer, no administrator rights, no console window — just a small icon in the system tray next to the clock.
+2. On first run the app detects that the client is not patched yet and asks to restart Devin Desktop. Confirm — it closes the client, applies all patches, relaunches it, and settles into the tray.
+3. **That is the entire setup.** From now on the tray app hosts the daemon, watches the client installation for updates, and silently re-applies the patch every time Devin Desktop updates itself. If a major client update breaks the patch anchors, the app downloads fresh signatures over the air and retries — the tray menu status line tells you what is happening.
+
+The client runs exactly as before — no debug flags, no special shortcuts. New in the session tab panel: the **+** menu now contains **Tabs Workshop** (always first) plus every installed plugin tab.
+
+### The developer way: devin-tab-cli
+
+If you want to hack on plugins or the platform itself, use the CLI instead — a single self-contained binary, no runtime dependencies. Build it once (see *Building core-rust* below) or grab a release binary, then:
 
 ```bat
 devin-tab-cli.exe apply
@@ -89,7 +98,7 @@ py core\patch.py --apply
 
 > **Note — install path.** `core/patch.py` has a hardcoded absolute path near the top of the file (`ASSETS = ...`); adjust it to your machine if your username differs. The Rust CLI does not have this problem — it auto-locates the install.
 
-### 2. Verify
+### Verify
 
 ```bat
 devin-tab-cli.exe status
@@ -97,25 +106,64 @@ devin-tab-cli.exe status
 
 Every entry should report `PATCHED`, plus `runtime bundle: injected`.
 
-### 3. Restart Devin Desktop fully
+### Restart Devin Desktop fully
 
-A reload (`Ctrl+R`) is **not** enough — Electron caches compiled modules in memory. Close the client completely and start it again. Open a session, press **+** in the session tab panel: your plugin tabs appear in the menu.
+A reload (`Ctrl+R`) is **not** enough — Electron caches compiled modules in memory. Close the client completely and start it again — normally, with no extra flags. Open a session, press **+** in the session tab panel: your plugin tabs appear in the menu.
 
-### 4. Unpatch / restore
+### Unpatch / restore
 
 ```bat
 devin-tab-cli.exe restore
 ```
 
-This copies every `.bak` back over the patched file, returning the client to a byte-identical pristine state. Restart the client afterwards.
+or use **Restore Original Client (Unpatch)** in the tray menu. This copies every `.bak` back over the patched file, returning the client to a byte-identical pristine state. Restart the client afterwards.
 
-### 5. (Optional) run the daemon for backend-capable tabs
+### The daemon
+
+The tray app hosts the daemon internally — if you use `DevinTab.exe`, there is nothing else to run. Standalone operation is still possible for development:
 
 ```bat
 core-rust\target\release\devin-tab-cli.exe daemon
 ```
 
 The daemon listens on `ws://127.0.0.1:8793` and spawns backends for every tab installed in `%USERPROFILE%\.devin\tabs\`. Tabs without a backend work fine without the daemon (their `context.rpc` invokes will simply reject).
+
+---
+
+## The tray application (DevinTab.exe)
+
+A background GUI application (`#![windows_subsystem = "windows"]` — no console window) that lives in the system notification area. It is self-sufficient on a clean machine: everything it needs for the first patch is embedded in the binary and unpacked on demand, so users never download anything else by hand.
+
+Right-clicking the tray icon opens the menu:
+
+| Item | What it does |
+|---|---|
+| `Status: Active (N tabs loaded)` | Non-clickable indicator. Also shows `Needs Signature Update` when the client updated past the known anchors and an over-the-air signature refresh failed, or `Devin Desktop not found` on machines without the client. |
+| `Re-apply Patch & Check Signatures` | Forces a full re-verification and re-patch cycle immediately. |
+| `Open Tabs Directory` | Opens `%USERPROFILE%\.devin\tabs` in Explorer — the folder where plugin tabs live. |
+| `Restore Original Client (Unpatch)` | Full rollback from `.bak` backups — the client returns to byte-identical pristine state. |
+| `Start with Windows` | Checkbox — writes/removes the autostart entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. |
+| `Restart Daemon & Backends` | Restarts the daemon and all plugin backend processes (useful after manually editing files inside a tab directory). |
+| `Exit` | Stops the WebSocket server and every plugin backend process cleanly — a job object guarantees no orphaned children survive even a hard crash of the tray app. |
+
+**Auto-repatch watcher.** The app watches the client's `resources\app` directory. When a client update rewrites the patched bundles, the watcher waits a couple of seconds for the writes to settle and silently re-applies the patch — in most cases you will never notice that an update happened.
+
+**Over-the-air signatures.** If a major client update invalidates anchors, the app downloads the current `signatures.toml` from this repository and retries automatically. Manual updates are never needed in normal operation.
+
+**Single instance.** Launching a second copy does nothing harmful — a system mutex keeps exactly one instance running.
+
+---
+
+## Tabs Workshop — installing tabs without restarting anything
+
+The runtime ships one built-in system tab — **Tabs Workshop** (`dta_workshop`) — which is always the first entry in the session tab panel's **+** menu, above all user plugins. It is the plugin manager living inside the client itself:
+
+- **Installed** — every tab found in `%USERPROFILE%\.devin\tabs` with its version and backend status (`running` / `stopped`), an enable/disable toggle that starts and stops the tab (including its backend process) **without restarting the client**, a backend log viewer, and an **Uninstall** button.
+- **Discover** — a catalog fed by the GitHub search API: repositories are shown as cards (name, author, description, stars) with an **Install** button — or **Update** when the installed copy is older than the upstream release.
+
+Installing, updating, enabling, disabling, and uninstalling tabs all happen **hot**: the daemon notifies the runtime about plugin changes, the runtime (re)evaluates the plugin's frontend code on the fly, and the tab appears in — or disappears from — the **+** menu without a Devin Desktop restart. In rare cases the menu needs to be closed and reopened once for a freshly installed type to show up.
+
+A plugin repository is expected to contain a valid `devin-tab.json` manifest at its root (or at the root of its release archive); the workshop validates the manifest before anything is written to disk and rolls back cleanly if a freshly installed backend fails to start.
 
 ---
 
@@ -165,7 +213,6 @@ Decorates your tab's button in the session tab strip. The strip is React-rendere
 
 | Method | Signature | Description |
 |---|---|---|
-| `setBadge` | `setBadge(value: string \| number \| null): void` | Red numeric/text badge in the tab's top-right corner. Pass `null` to clear. |
 | `setStatus` | `setStatus(status: 'idle' \| 'running' \| 'error' \| 'done' \| null): void` | Colored status dot in the tab's bottom-left corner: idle grey, running blue, error red, done green. Pass `null` to clear. |
 | `setTitle` | `setTitle(title: string \| null): void` | Override the tab strip label text. Pass `null` to restore the original title. |
 
@@ -188,12 +235,13 @@ The session composer is a Slate.js contenteditable. Insertion uses the browser-n
 | `onSwitch` | `(cb) => unsubscribe` | Fires when the host window switches to a different session. Callback receives the new session snapshot. Detection is polling-based (1 s) over DOM/URL heuristics — expect up to a second of latency. |
 | `onVisibilityChange` | `(cb) => unsubscribe` | Fires when your tab becomes visible or hidden, via `IntersectionObserver`. The callback receives a boolean and also fires once immediately with the initial state. |
 
-### `context.ui` — theme
+### `context.ui` — theme and notifications
 
 | Member | Type | Description |
 |---|---|---|
 | `theme` | `'dark' \| 'light'` (readonly getter) | Current client theme. Detection order: `body.dark`/`body.light` class (the client's real mechanism), then `documentElement` classes and `data-theme` attributes, then the OS-level `prefers-color-scheme` media query. Evaluated live on every read. |
 | `onThemeChange` | `(cb) => unsubscribe` | Fires when the detected theme changes. Watched through a MutationObserver on `body`/`html` class attributes plus the OS media query. |
+| `showToast` | `showToast(message: string, type?: 'info' \| 'success' \| 'warning' \| 'error'): void` | Shows a transient toast notification card inside the client's UI, styled after the host theme. Use sparingly — for events the user would otherwise miss, not as a logging channel. |
 
 ### `context.rpc` — daemon bridge
 
@@ -369,7 +417,7 @@ A complete minimal plugin — [`examples/hello-world-tab/plugin.js`](examples/he
         themeLine.textContent = 'theme: ' + theme;
       });
       context.tab.setStatus('running');
-      context.tab.setBadge(1);
+      context.ui.showToast('Hello tab mounted', 'success');
 
       return function () {          // cleanup on unmount
         offTheme();
@@ -386,7 +434,7 @@ Walkthrough:
 2. **Mind the CSP.** Everything is DOM API — `createElement`/`textContent`/`appendChild`. Never `innerHTML`: the client's TrustedTypes policy will throw and your tab will fail to render.
 3. **Re-apply the patches.** The patcher bundles plugin code into the client at patch time: `devin-tab-cli.exe apply` strips the previous injection and re-injects fresh plugin code in place (byte-idempotent — repeat applies don't grow the file). Then **fully restart** the client.
 4. **Open your tab** from the **+** menu of any session tab panel. The patcher statically injects your `dta_<id>` type into the client's menu catalog at patch time, so the menu sees it from the first frame — no runtime race.
-5. **Iterate.** Editing the plugin file alone does nothing — the client runs the bundled copy. Re-apply patches and restart after every change. (Yes, this is slow; a watcher workflow is on the roadmap.)
+5. **Iterate.** Two workflows exist. For a tab installed in `~/.devin/tabs/` (the Tabs Workshop layout), edit the frontend file in place and toggle the tab off and on in the workshop — the runtime re-evaluates the plugin hot, no client restart. For a statically bundled plugin (the `plugins/` folder next to the patcher), re-apply the patches and fully restart the client — the static copy is baked into the bundle at patch time.
 6. **Add a backend** when you need one: drop a manifest plus executable into `~/.devin/tabs/<id>/`, run `devin-tab-cli daemon`, and use `context.rpc.invoke` / `context.rpc.subscribe`. Your backend can be written in anything that can read stdin and write stdout — the protocol is newline-delimited JSON.
 
 Styling tips: match the host by reading `context.ui.theme` once and subscribing to `onThemeChange`; prefer the client's own CSS variables (`--popover`, `--foreground`, `--border`, …) with hard fallbacks — then your tab restyles itself automatically when the user flips themes.
@@ -404,7 +452,11 @@ Styling tips: match the host by reading `context.ui.theme` once and subscribing 
 | `rpc` invokes always reject | Daemon not running, or tab has no backend installed | Start `devin-tab-cli daemon`; check `%USERPROFILE%\.devin\tabs\<id>\devin-tab.json` exists with a correct `backend.command`. |
 | Backend pushes never arrive | Subscription race or daemon restart | Nothing to fix in your code — the runtime re-sends subscriptions on every reconnect. Check the backend writes NDJSON frames with **no stdout noise** (any non-JSON line corrupts the stream). |
 | Backend method returns `-32001` | No backend registered for that tab id | Verify manifest `id` matches the plugin `id` exactly. |
-| Patching worked, then everything reverted | Client auto-updated and overwrote its files | Re-run `--apply`. Consider backing up your patched chunks. |
+| Patching worked, then everything reverted | Client auto-updated and overwrote its files | With the tray app this heals itself within seconds. With the CLI, re-run `--apply`. |
+| Tab shows "daemon unavailable" while the daemon is clearly running | The tab is *disabled* — its backend is stopped, so the daemon has nothing to route to | Open Tabs Workshop → Installed and flip the toggle on. The disabled state persists across restarts by design. |
+| A disabled tab never re-enables itself | Enabling writes are explicit — either the workshop toggle or deleting `disabled.marker` inside the tab's folder | Same as above; if enabling fails, the tab's backend most likely exits immediately at startup — check its log from the workshop. |
+| Tray status stuck at `Needs Signature Update` | A major client update invalidated anchors and the over-the-air signature refresh failed | Check connectivity to GitHub, then `Re-apply Patch & Check Signatures`. If it persists, the repository signatures need an update — open an issue. |
+| Hot-installed tab missing from the **+** menu | The client's menu cache occasionally lags dynamic registrations | Close and reopen the **+** menu once; if still missing, use `Restart Daemon & Backends` in the tray menu. |
 | `cargo build` fails on Windows in `getrandom`/`raw-dylib` | `tokio-tungstenite` got bumped past `=0.26.0` | Restore the exact pin, `cargo update -p tokio-tungstenite --precise 0.26.0`, rebuild. |
 
 ---

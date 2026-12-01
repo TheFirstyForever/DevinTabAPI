@@ -28,6 +28,9 @@ type DevinTabTheme = 'dark' | 'light';
 /** Lifecycle status shown on the tab strip. */
 type DevinTabStatus = 'idle' | 'running' | 'error' | 'done';
 
+/** Toast notification severity level. */
+type DevinTabToastType = 'info' | 'success' | 'warning' | 'error';
+
 /** Kind of session the host window is attached to. */
 type DevinTabSessionMode = 'local' | 'cloud' | 'acp';
 
@@ -53,11 +56,6 @@ interface DevinTabChatAPI {
  * Control over this tab's own chrome in the tab strip.
  */
 interface DevinTabSelfAPI {
-  /**
-   * Badge shown on the tab — a number or short string.
-   * Pass null to clear the badge.
-   */
-  setBadge(value: string | number | null): void;
   /** Lifecycle status reflected on the tab strip (spinner, dot, …). */
   setStatus(status: DevinTabStatus): void;
   /** Override the tab strip title. */
@@ -88,7 +86,7 @@ interface DevinTabSessionAPI {
 }
 
 /**
- * Host UI integration: theme detection.
+ * Host UI integration: theme detection and toast notifications.
  */
 interface DevinTabUIAPI {
   /** Current color theme of the client. */
@@ -97,6 +95,8 @@ interface DevinTabUIAPI {
    * Fires when the client theme changes. Returns an unsubscribe function.
    */
   onThemeChange(cb: (theme: DevinTabTheme) => void): DevinTabUnsubscribe;
+  /** Show a transient toast notification in the client's UI. */
+  showToast(message: string, type?: DevinTabToastType): void;
 }
 
 /**

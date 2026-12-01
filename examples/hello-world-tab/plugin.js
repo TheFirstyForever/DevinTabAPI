@@ -33,7 +33,7 @@
         themeLine.textContent = 'theme: ' + theme;
       });
       context.tab.setStatus('running');
-      context.tab.setBadge(1);
+      context.ui.showToast('Hello tab mounted', 'success');
 
       return function () {          // cleanup on unmount
         offTheme();

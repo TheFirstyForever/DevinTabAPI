@@ -249,10 +249,28 @@ async fn install_plugin(params: &Value, router: Arc<Router>) -> Result<Value, Wo
         .get("releaseUrl")
         .and_then(Value::as_str)
         .or_else(|| params.get("release_url").and_then(Value::as_str))
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| invalid_params("missing releaseUrl"))?;
+        .filter(|value| !value.trim().is_empty());
+    let zipball_url = params
+        .get("zipballUrl")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("zipball_url").and_then(Value::as_str))
+        .filter(|value| !value.trim().is_empty());
+    if release_url.is_none() && zipball_url.is_none() {
+        return Err(invalid_params("missing releaseUrl or zipballUrl"));
+    }
 
-    let bytes = download_release(release_url).await?;
+    // Release assets are preferred; the repo source zipball is the fallback for
+    // repositories that publish no release assets at all.
+    let bytes = match release_url {
+        Some(url) => match download_release(url).await {
+            Ok(bytes) => bytes,
+            Err(primary_error) => match zipball_url {
+                Some(fallback) => download_release(fallback).await?,
+                None => return Err(primary_error),
+            },
+        },
+        None => download_release(zipball_url.expect("checked above")).await?,
+    };
     let tabs_dir = tabs_dir();
     std::fs::create_dir_all(&tabs_dir).map_err(|error| {
         workshop_error(format!("cannot create tabs directory '{}': {error}", tabs_dir.display()))
@@ -392,7 +410,7 @@ async fn install_plugin(params: &Value, router: Arc<Router>) -> Result<Value, Wo
     }
 
     broadcast_plugins_changed(&router, &action, &id);
-    dlog!("[workshop] {action} '{id}' from {repo} ({release_url})");
+    dlog!("[workshop] {action} '{id}' from {repo} ({release_url:?})");
     let status = router.backend_status(&id);
     Ok(json!({
         "ok": true,
