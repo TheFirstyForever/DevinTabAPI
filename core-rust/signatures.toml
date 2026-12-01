@@ -311,6 +311,28 @@ replacement_template = '''function ${fn}(${arg},{hostEditor:${he}}){if(${arg}.ty
 marker = '''type\.startsWith\(`dta_`\)\)return!1'''
 enabled = true
 
+
+# --- 15. Preview-category isolation in Ru() -------------------------------------
+# ROOT CAUSE of mutual eviction between dta_ tabs, verified in CDrYMU1w:
+# the insert function Ru() treats every ephemeral tab as a VS Code-style preview:
+#   let n = tabs.findIndex(e => Cu(e) && cat(e) === cat(newTab));
+#   n !== -1 -> the existing tab is REPLACED instead of inserting the new one.
+# The category arrow falls through to `editor` for every dta_ type, so with the
+# ephemeral classifier patch all dta_ tabs shared one category and any newly
+# opened dta_ tab evicted the previously opened one (workshop <-> subagents).
+# Giving every dta_ type its own category (`dta:`+type) makes cross-type
+# eviction impossible; same-type duplicates never reach this branch because
+# the key-dedupe above (Z-keyed findIndex) activates the existing tab first.
+[[rule]]
+id = "15_preview_category_isolation"
+description = "Ru() insert: give each dta_ type its own preview category so dta_ tabs never evict each other"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "namedDescriptionKey"
+pattern = '''(?P<v>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.type===`new_tab`\?`new_tab`:`editor`'''
+replacement_template = '''${v}.type===`new_tab`?`new_tab`:${v}.type.startsWith(`dta_`)?`dta:`+${v}.type:`editor`'''
+marker = '''startsWith\(`dta_`\)\?`dta:`'''
+enabled = true
+
 # =============================================================================
 # VALIDATION & STABILITY NOTES
 # =============================================================================

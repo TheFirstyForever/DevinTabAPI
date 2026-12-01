@@ -76,6 +76,19 @@ ER_DEFAULT = dict(
     label='WTP: ER prefix-dispatch → DTA host',
 )
 
+
+# --- 2c. Ru() preview-category isolation: dta_ types must not evict each other ---
+# ROOT CAUSE of mutual tab eviction, verified in CDrYMU1w @~71515: the insert
+# path replaces an existing ephemeral tab when categories match, and all dta_
+# tabs fell into the shared `editor` category. Per-type categories end it.
+RU_CATEGORY = dict(
+    file=APPINIT_REG,
+    anchor='e.type===`new_tab`?`new_tab`:`editor`',
+    replacement='e.type===`new_tab`?`new_tab`:e.type.startsWith(`dta_`)?`dta:`+e.type:`editor`',
+    marker='startsWith(`dta_`)?`dta:`',
+    label='CDrY: Ru() per-type category for dta_',
+)
+
 # --- 3. Menu catalog: static plugin types inside Kt + expose array ---------
 # CRITICAL: the menu filter is useMemo-cached — runtime push into Kt is invisible
 # to it. Plugin types must be inside the array literal from the start.
@@ -225,7 +238,7 @@ def defined_patches():
     """Only patches whose anchors are filled in. KT replacement is dynamic."""
     KT_EXPOSE['replacement'] = kt_replacement()
     out = []
-    for p in (SER1, SER2, HF_EPHEMERAL, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER,
+    for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER,
               BV_LOAD, BV_SAVE, BV_ACTIVE, BV_CLOSED, UH_VISIBLE):
         if p['anchor'] and p['replacement']:
             out.append(p)
@@ -362,7 +375,7 @@ def inject_bundle(check_only=False):
 
 def restore():
     print('== RESTORE from .bak ==')
-    files = sorted({p['file'] for p in (SER1, SER2, HF_EPHEMERAL, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER, BV_LOAD, BV_SAVE, BV_ACTIVE, BV_CLOSED, UH_VISIBLE)})
+    files = sorted({p['file'] for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER, BV_LOAD, BV_SAVE, BV_ACTIVE, BV_CLOSED, UH_VISIBLE)})
     restored, missing = [], []
     for f in files:
         path = os.path.join(ASSETS, f)
@@ -381,7 +394,7 @@ def restore():
 
 def status():
     print('== DevinTabAPI patch status ==')
-    for p in (SER1, SER2, HF_EPHEMERAL, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER):
+    for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER):
         path = os.path.join(ASSETS, p['file'])
         if not os.path.exists(path):
             state = 'FILE MISSING'
@@ -405,7 +418,7 @@ def apply():
         print(f'ERROR: assets dir not found:\n  {ASSETS}')
         sys.exit(1)
     patches = defined_patches()
-    pending = [p['label'] for p in (SER1, SER2, HF_EPHEMERAL, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER) if not p['anchor']]
+    pending = [p['label'] for p in (SER1, SER2, HF_EPHEMERAL, RU_CATEGORY, ER_DEFAULT, KT_EXPOSE, LL_CHECK, YV_FALLBACK, MENU_LABEL, MENU_FILTER, MENU_RENDER) if not p['anchor']]
     if pending:
         print('NOTE: anchors still pending for:')
         for x in pending:
