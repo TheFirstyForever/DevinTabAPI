@@ -1,0 +1,32 @@
+[package]
+name = "devin-tab-cli"
+version = "0.1.0"
+edition = "2021"
+
+# Several dependencies are intentional foundations for later commands.
+[lints.cargo]
+unused_dependencies = "allow"
+
+[[bin]]
+name = "devin-tab-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "~4.5", features = ["derive"] }
+regex = "~1.11"
+serde = { version = "~1.0", features = ["derive"] }
+serde_json = "~1.0"
+toml = "~0.8"
+sha2 = "~0.10"
+base64 = "~0.22"
+sysinfo = "~0.30"
+anyhow = "~1.0"
+tokio = { version = "~1.40", features = ["rt-multi-thread", "macros", "process", "net", "time", "io-util", "sync"] }
+futures-util = "~0.3"
+# Exact pins on purpose: tungstenite 0.26.2+/0.27+ requires rand 0.9+ → getrandom
+# 0.3+, which uses raw-dylib linking — that needs dlltool.exe, absent on this
+# machine (no MSVC, no MSYS2). tungstenite 0.26.0 uses rand 0.8 → getrandom 0.2
+# with classic import-library linking, which the gnu toolchain ships.
+tokio-tungstenite = "=0.26.0"
+# Resolution pin only (not used directly): forces the rand-0.8 line described above.
+tungstenite = "=0.26.0"

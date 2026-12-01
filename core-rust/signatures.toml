@@ -1,0 +1,392 @@
+# =============================================================================
+# signatures.toml — declarative structural signatures for the Devin Desktop
+# bundle patcher (Rust reimplementation of core/patch.py).
+#
+# DESIGN GOAL: survive client auto-updates. Devin Desktop re-minifies its
+# bundles on every release, so all minified identifiers (St, Z, Cu, OR, Kt,
+# ML, LL, yv, bv, uH, _f, ...) are CAPTURED by named regex groups — never
+# hardcoded. Only structurally stable anchors are matched literally:
+#   - backtick string literals:  `worklog` `new_tab` `campaign` `file:` ...
+#   - property names (never minified): hostEditor, devinId, tab, state,
+#     contentClassName, label, icon, PredefinedTab, startsWith, type ...
+#   - syntax skeleton: switch(X.type){case, .filter(x=>!y&&!z.has(x)?!1: ...
+#
+# -----------------------------------------------------------------------------
+# FORMAT
+# -----------------------------------------------------------------------------
+# [[rule]]
+#   id                   unique rule id, executed in file order
+#   description          human-readable purpose
+#   file_glob            glob matched against assets/ dir, e.g.
+#                        "chunk-app-initial-*.js". NEVER contains the build
+#                        hash — the hash changes every release.
+#   file_hint            optional discriminator substring. When file_glob
+#                        matches several files (the app-initial family is
+#                        100+ chunks sharing one prefix!), the engine picks
+#                        the file(s) CONTAINING this literal string. Each
+#                        hint below was verified unique across all 137
+#                        chunk-app-initial files of the reference build.
+#                        Must itself be update-stable (string literal or
+#                        property name, never a minified identifier).
+#   pattern              Rust `regex` crate syntax. NO lookahead/lookbehind,
+#                        NO backreferences (unsupported by the crate).
+#                        Minified identifiers are captured with named groups:
+#                        (?P<name>[A-Za-z_$][A-Za-z0-9_$]{0,3})
+#                        The pattern MUST be unique in its target file:
+#                        exactly 1 match, verified against the pristine
+#                        reference build (see validation notes at bottom).
+#   replacement_template replacement for the WHOLE match. Re-emits every
+#                        captured identifier through ${group} so the patched
+#                        code references the real variables of the surrounding
+#                        minified scope. Because the pattern usually spans
+#                        MORE context than the inserted code, the template
+#                        mostly reproduces the original text plus the
+#                        injection. Rust replacement syntax: ${group};
+#                        literal `$` would have to be written `$$` (none of
+#                        the templates below need a literal dollar sign).
+#   marker               DETECTOR of the already-patched state, in Rust regex
+#                        syntax too (plain strings are valid regexes; simple
+#                        rules use them literally). The engine must check the
+#                        marker BEFORE matching `pattern`: if the marker
+#                        matches anywhere in the file, the rule is skipped
+#                        as already applied. Markers deliberately avoid
+#                        minified identifiers by using regex character
+#                        classes, so they survive re-minification and never
+#                        depend on captured groups (a patched file may no
+#                        longer match `pattern`, leaving nothing to capture).
+#   enabled              bool; rules can be switched off without deletion.
+#
+# ENGINE CONTRACT (proposed):
+#   1. Expand file_glob in assets/. If file_hint present — keep only files
+#      containing it. Exactly one file must remain, else rule is skipped
+#      with a warning (safe failure, nothing is corrupted).
+#   2. If `marker` regex matches the file content -> skip ("already").
+#   3. If `pattern` matches exactly once -> replace with rendered template.
+#      Zero or multiple matches -> skip with warning, NEVER guess.
+#   4. Replacement rendering substitutes ${group} from the match captures.
+#
+# SPECIAL PLACEHOLDER — ${plugin_types}:
+#   rule 05_menu_catalog_types is dynamic: the replacement embeds the list
+#   of plugin tab types discovered on disk. The engine must scan
+#   <project>/plugins/*/plugin.js (sorted by directory name), extract the
+#   first  id\s*:\s*['"]([\w-]+)['"]  match of each file, prefix the id with
+#   "dta_" unless already prefixed, and render ${plugin_types} as a
+#   concatenation of  ,`dta_xxx`  fragments (leading comma, backtick-quoted,
+#   no trailing comma). Empty list -> empty string. This mirrors
+#   kt_replacement() in core/patch.py exactly.
+#
+# 15th PATCH POINT — BUNDLE INJECTION (not a regex rule, documented here):
+#   the runtime+plugins bundle is injected once into the WorkspaceTabPanel
+#   chunk immediately BEFORE the last occurrence of the ASCII token
+#   "export{" (rfind semantics). Bundle layout:
+#       \n;// ==== DTA-RUNTIME-BEGIN ====\n<runtime>\n;// ==== DTA-RUNTIME-END ====\n
+#       \n;// ==== DTA-PLUGIN-BEGIN <name> ====\n<code>\n;// ==== DTA-PLUGIN-END <name> ====\n
+#   Idempotency/refresh: before injecting, strip everything between the
+#   DTA-RUNTIME/PLUGIN BEGIN/END marker pairs (they are literal ASCII,
+#   never minified — they are ours). Presence of "DTA-RUNTIME-BEGIN" is the
+#   injected-state detector. This mechanism needs no signature because
+#   "export{" is generated by the bundler runtime, not by minified sources.
+# =============================================================================
+
+
+# --- 1. Key serializers ------------------------------------------------------
+# Both the menu chunk and the registry chunk carry a key serializer of shape
+#   function XX(e){switch(e.type){case`worklog`:case`shell`:...
+# Tab-type keys are the identity of a tab; the switch whitelists built-in
+# types only, so dta_ keys would be mangled. Inject a prefix pass-through
+# right after the opening brace.
+
+[[rule]]
+id = "01_key_serializer_menu"
+description = "Key serializer prefix rule in the menu chunk: dta_ types serialize to themselves"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "connectionScheduleAvailable"
+pattern = '''function (?P<ser>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\{switch\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\{case`worklog`'''
+replacement_template = '''function ${ser}(${arg}){if(${arg}.type.startsWith(`dta_`))return ${arg}.type;switch(${arg}.type){case`worklog`'''
+marker = '''type\.startsWith\(`dta_`\)\)return [A-Za-z_$][A-Za-z0-9_$]{0,3}\.type;switch'''
+enabled = true
+
+[[rule]]
+id = "02_key_serializer_registry"
+description = "Key serializer prefix rule in the registry chunk: dta_ types serialize to themselves"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "namedDescriptionKey"
+pattern = '''function (?P<ser>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\{switch\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\{case`worklog`'''
+replacement_template = '''function ${ser}(${arg}){if(${arg}.type.startsWith(`dta_`))return ${arg}.type;switch(${arg}.type){case`worklog`'''
+marker = '''type\.startsWith\(`dta_`\)\)return [A-Za-z_$][A-Za-z0-9_$]{0,3}\.type;switch'''
+enabled = true
+
+# --- 2. Ephemeral classifier ---------------------------------------------------
+# function XX(e){return e.type===`new_tab`||(e.type===`remote_file`||...)}
+# decides which tabs are ephemeral (never synced to the cloud, dropped on
+# merge). dta_ tabs are local-only plugin surfaces: classifying them
+# ephemeral up front covers both the sync exclusion and merge-time
+# preservation, because both paths flow through this classifier.
+
+[[rule]]
+id = "03_ephemeral_classifier"
+description = "Ephemeral classifier in the registry chunk: dta_ tabs are local-only, never synced"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "namedDescriptionKey"
+pattern = '''function (?P<hf>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\{return [A-Za-z_$][A-Za-z0-9_$]{0,3}\.type===`new_tab`'''
+replacement_template = '''function ${hf}(${arg}){if(${arg}.type.startsWith(`dta_`))return!0;return ${arg}.type===`new_tab`'''
+marker = '''type\.startsWith\(`dta_`\)\)return!0'''
+enabled = true
+
+# --- 3. Render dispatcher ------------------------------------------------------
+# function ER({tab:e,devinId:t,state:{...}}){ let a=(e,t)=>(0,OR.jsx)(Lm,
+# {tabType:e,children:t}); switch(e.type){case`worklog`:...
+# is THE tab-content renderer of the workspace strip. The pattern spans the
+# full function signature (wider than the python patcher's anchor) because
+# the injected dispatch needs the real names of FIVE minified slots:
+# the dispatcher itself is irrelevant, but `tab`/`devinId` destructure
+# targets, the local jsx-helper arrow, the jsx runtime namespace and the
+# wrapper component all feed the replacement.
+# tab / devinId / state / tabType / children are property names — stable.
+
+[[rule]]
+id = "04_render_dispatcher"
+description = "Workspace render dispatcher: prefix-dispatch dta_ types to window.__DTA_HOST"
+file_glob = "chunk-WorkspaceTabPanel-*.js"
+pattern = '''function (?P<er>[A-Za-z_$][A-Za-z0-9_$]{0,3})\(\{tab:(?P<tab>[A-Za-z_$][A-Za-z0-9_$]{0,3}),devinId:(?P<dev>[A-Za-z_$][A-Za-z0-9_$]{0,3}),state:\{(?P<statebody>[^}]*)\}\}\)\{let (?P<helper>[A-Za-z_$][A-Za-z0-9_$]{0,3})=\((?P<p1>[A-Za-z_$][A-Za-z0-9_$]{0,3}),(?P<p2>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)=>\(0,(?P<jsx>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.jsx\)\((?P<comp>[A-Za-z_$][A-Za-z0-9_$]{0,3}),\{tabType:(?P<p3>[A-Za-z_$][A-Za-z0-9_$]{0,3}),children:(?P<p4>[A-Za-z_$][A-Za-z0-9_$]{0,3})\}\);switch\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\{case`worklog`'''
+replacement_template = '''function ${er}({tab:${tab},devinId:${dev},state:{${statebody}}}){let ${helper}=(${p1},${p2})=>(0,${jsx}.jsx)(${comp},{tabType:${p3},children:${p4}});if(${tab}.type.startsWith(`dta_`))return ${helper}(${tab}.type,(0,${jsx}.jsx)(window.__DTA_HOST,{tabType:${tab}.type,devinId:${dev}}));switch(${tab}.type){case`worklog`'''
+marker = '''__DTA_HOST'''
+enabled = true
+
+# --- 4. Menu catalog -----------------------------------------------------------
+# The "add tab" menu is built from a static array literal of built-in type
+# names inside a lazy-init comma chain:
+#   ...,Kt=[`diff`,`worklog`,...,`campaign`,`migration_plan`,`artifacts`],...
+# The menu filter is useMemo-cached, so pushing into the array at runtime is
+# invisible — plugin types must be inside the array literal itself. The tail
+# `campaign`,`migration_plan`,`artifacts` is load-bearing: a second similar
+# array in the same chunk ends with `artifacts`,`todo`] and must NOT match;
+# requiring the closing bracket right after `artifacts` discriminates them.
+
+[[rule]]
+id = "05_menu_catalog_types"
+description = "Static menu type array: append plugin types inside the literal, expose array as window.__dtaKt"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "connectionScheduleAvailable"
+pattern = '''(?P<arr>[A-Za-z_$][A-Za-z0-9_$]{0,3})=\[(?P<items>(?:`[a-z_0-9]+`,)*`campaign`,`migration_plan`,`artifacts`)\]'''
+replacement_template = '''${arr}=[${items}${plugin_types}],window.__dtaKt=${arr},window.DevinTabAPI&&window.DevinTabAPI.__flushKt&&window.DevinTabAPI.__flushKt()'''
+marker = '''window\.__dtaKt='''
+enabled = true
+
+# --- 5. EmbeddedSession predefined-check ---------------------------------------
+# function XX(e){return YY.has(e)} gates the "predefined tab type" Set.
+# dta_ types are dynamically registered, they can never be in the static
+# Set — the check must pass them by prefix.
+
+[[rule]]
+id = "06_predefined_check"
+description = "Predefined-type Set check: pass dta_ types by prefix"
+file_glob = "chunk-EmbeddedSession-*.js"
+pattern = '''function (?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\{return (?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\}'''
+replacement_template = '''function ${fn}(${arg}){return ${set}.has(${arg})||typeof ${arg}===`string`&&${arg}.startsWith(`dta_`)}'''
+marker = '''===`string`&&[A-Za-z_$][A-Za-z0-9_$]{0,3}\.startsWith\(`dta_`\)'''
+enabled = true
+
+# --- 6. Registry fallback --------------------------------------------------------
+# mv() resolves tab metadata (label/icon) through the yv registry:
+#   ...,r=yv[e];if(!r)return{label:e,icon:null,contentClassName:vv};...
+# Unknown (dta_) types hit the !r fallback and render with the raw type
+# string as label and no icon. The patch teaches the fallback to ask
+# window.DevinTabAPI for the plugin-provided title/icon first.
+# label / icon / contentClassName are property names — stable anchors.
+
+[[rule]]
+id = "07_registry_fallback"
+description = "Registry metadata fallback: read title/icon from window.DevinTabAPI for unknown types"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "namedDescriptionKey"
+pattern = '''if\(!(?P<r>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)return\{label:(?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3}),icon:null,contentClassName:(?P<vv>[A-Za-z_$][A-Za-z0-9_$]{0,3})\}'''
+replacement_template = '''if(!${r}){let dd=window.DevinTabAPI&&window.DevinTabAPI.__getDef?window.DevinTabAPI.__getDef(${arg}):null;return{label:(dd&&dd.title)||${arg},icon:window.DevinTabAPI&&window.DevinTabAPI.getIcon?window.DevinTabAPI.getIcon(${arg}):null,contentClassName:${vv}}}'''
+marker = '''DevinTabAPI\.getIcon'''
+enabled = true
+
+# --- 7. Menu type-filter gate ----------------------------------------------------
+# The add-tab menu applies a hard gate before any rendering:
+#   ES.filter(e=>!y&&!yH.has(e)?!1:e===`segmentation`?...)
+# Unknown types are dropped by the first ternary unless the cloud record
+# (y) is truthy, because yH is a fixed Set of 15 built-in types. The patch
+# adds a dta_ prefix exception; such types then fall through the whole
+# ternary chain to the final truthy branch.
+
+[[rule]]
+id = "08_menu_type_filter"
+description = "Add-tab menu filter: let dta_ types pass the first-ternary gate"
+file_glob = "chunk-EmbeddedSession-*.js"
+pattern = '''(?P<arr>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.filter\((?P<farg>[A-Za-z_$][A-Za-z0-9_$]{0,3})=>!(?P<cloud>[A-Za-z_$][A-Za-z0-9_$]{0,3})&&!(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\?!1:[A-Za-z_$][A-Za-z0-9_$]{0,3}===`segmentation`'''
+replacement_template = '''${arr}.filter(${farg}=>!${cloud}&&!${set}.has(${farg})&&!${farg}.startsWith(`dta_`)?!1:${farg}===`segmentation`'''
+marker = '''startsWith\(`dta_`\)\?!1:'''
+enabled = true
+
+# --- 8. Menu item render ---------------------------------------------------------
+# The menu item render branches on the predefined check:
+#   ...):ML(e)?(0,IL.jsx)(xk.PredefinedTab,...):(0,IL.jsx)(xk.CustomTab,...)
+# PredefinedTab looks the type up in a hardcoded map of 8 built-ins; for
+# dta_ types the lookup is undefined and the click handler dies.
+# CustomTab takes everything from props — safe. Since rule 06 makes dta_
+# types pass the predefined check, this patch steers them back into the
+# CustomTab branch. `PredefinedTab` is an exported component property and
+# survives minification — a stable anchor.
+
+[[rule]]
+id = "09_menu_item_render"
+description = "Menu item render: dta_ types go to CustomTab branch, not PredefinedTab"
+file_glob = "chunk-EmbeddedSession-*.js"
+pattern = '''\):(?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\?\(0,(?P<jsx>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.jsx\)\((?P<ns>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.PredefinedTab'''
+replacement_template = '''):${fn}(${arg})&&!${arg}.startsWith(`dta_`)?(0,${jsx}.jsx)(${ns}.PredefinedTab'''
+marker = '''startsWith\(`dta_`\)\?\(0,'''
+enabled = true
+
+# --- 9. Persistence whitelist (4 rules) ------------------------------------------
+# The session-tabs persistence layer (localStorage key prefix `session-tabs:`)
+# whitelists tab types through a hardcoded Set at FOUR independent gates:
+#   load filter, save filter, activeTabId validator, closedTabIds validator.
+# A tab failing any of them is silently stripped on save or on load — this
+# is the root cause of dta_ tabs dying across restarts. All four replacements
+# use the same shape: keep the original Set check, add a prefix alternative.
+# The `file:` literal in rules 12/13 is part of the ORIGINAL prefix chain
+# (tab ids for file tabs are `file:<path>`) — stable, and it makes the
+# pattern self-destroying after patching (no double-apply even without the
+# marker).
+
+[[rule]]
+id = "10_persist_load_filter"
+description = "Persistence load filter: dta_ tabs survive the localStorage read path"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "session-tabs:"
+pattern = '''\|\|!(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.type\)\)return!1'''
+replacement_template = '''||!(${set}.has(${arg}.type)||${arg}.type.startsWith(`dta_`)))return!1'''
+marker = '''type\.startsWith\(`dta_`\)\)\)return!1'''
+enabled = true
+
+[[rule]]
+id = "11_persist_save_filter"
+description = "Persistence save filter: dta_ tabs survive the localStorage write path"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "session-tabs:"
+pattern = '''return (?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.type\)\}\)'''
+replacement_template = '''return ${set}.has(${arg}.type)||${arg}.type.startsWith(`dta_`)})'''
+marker = '''type\.startsWith\(`dta_`\)\}\)'''
+enabled = true
+
+[[rule]]
+id = "12_persist_active_tab"
+description = "Persistence activeTabId validator: accept dta_ tab ids"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "session-tabs:"
+pattern = '''(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\|\|(?P<fn2>[A-Za-z_$][A-Za-z0-9_$]{0,3})\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\|\|[A-Za-z_$][A-Za-z0-9_$]{0,3}\.startsWith\(`file:`\)'''
+replacement_template = '''${set}.has(${arg})||${arg}.startsWith(`dta_`)||${fn2}(${arg})||${arg}.startsWith(`file:`)'''
+marker = '''startsWith\(`dta_`\)\|\|[A-Za-z_$][A-Za-z0-9_$]{0,3}\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\|\|'''
+enabled = true
+
+[[rule]]
+id = "13_persist_closed_tabs"
+description = "Persistence closedTabIds validator: accept dta_ tab ids"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "session-tabs:"
+pattern = '''\((?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\|\|[A-Za-z_$][A-Za-z0-9_$]{0,3}\.startsWith\(`file:`\)'''
+replacement_template = '''(${set}.has(${arg})||${arg}.startsWith(`dta_`)||${arg}.startsWith(`file:`)'''
+marker = '''startsWith\(`dta_`\)\|\|[A-Za-z_$][A-Za-z0-9_$]{0,3}\.startsWith\(`file:`\)'''
+enabled = true
+
+# --- 10. Visibility filter -------------------------------------------------------
+# function XX(e,{hostEditor:t}){return t&&_f(e)?!1:!yH.has(e.type)}
+# vetoes tabs from the visible strip in non-cloud (ACP/local) sessions:
+# any type outside the hardcoded yH Set is dropped BEFORE the strip ever
+# renders — the root cause of zero tab presence despite live state.
+# `hostEditor` is a destructured property name — stable across minification.
+# Injecting an early return-!1 (= never veto) for dta_ types preserves the
+# original logic for everything else.
+
+[[rule]]
+id = "14_visibility_filter"
+description = "Tab strip visibility filter: never veto dta_ tab types"
+file_glob = "chunk-EmbeddedSession-*.js"
+pattern = '''function (?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3}),\{hostEditor:(?P<he>[A-Za-z_$][A-Za-z0-9_$]{0,3})\}\)\{return [A-Za-z_$][A-Za-z0-9_$]{0,3}&&(?P<hf>[A-Za-z_$][A-Za-z0-9_$]{0,3})\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\?!1:!(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\}'''
+replacement_template = '''function ${fn}(${arg},{hostEditor:${he}}){if(${arg}.type.startsWith(`dta_`))return!1;return ${he}&&${hf}(${arg})?!1:!${set}.has(${arg}.type)}'''
+marker = '''type\.startsWith\(`dta_`\)\)return!1'''
+enabled = true
+
+# =============================================================================
+# VALIDATION & STABILITY NOTES
+# =============================================================================
+#
+# Reference build: Devin Desktop 2025-12 (chunks chunk-WorkspaceTabPanel-
+# CRA66djp, chunk-EmbeddedSession-kA4_l85J, chunk-app-initial-B5_wt4rw /
+# CDrYMU1w / Dwto7_XB). Every pattern above was validated against the
+# pristine .bak copies of this build: re.compile() clean, EXACTLY ONE match
+# per target file, and every captured group holding the expected minified
+# identifier of the reference build (ser=St/Z, hf=Cu, er=ER, arr=Kt/ES,
+# fn=ML/uH, set=LL/yH/bv, jsx=OR/IL, comp=Lm, ns=xk, hf(_f), fn2=sr, ...).
+#
+# VALIDATED PROPERTIES of this ruleset (against the reference build):
+#   1. Every rendered replacement_template is byte-identical to what the
+#      reference python patcher produced in the live patched files (proof:
+#      the rendered string is found verbatim in the live file for all 14).
+#   2. EVERY pattern is SELF-DESTROYING: after the replacement is applied,
+#      the pattern no longer matches anywhere in the file (live patched
+#      files show 0 matches for all 14). Double-application is therefore
+#      impossible even if the marker check is bypassed — the marker is the
+#      cheap early-exit, not the only line of defense. No patched file
+#      retains a positive pattern match, so there are NO exceptions where
+#      the marker alone carries the idempotency.
+#   3. Marker isolation: for every multi-rule file, applying all rules of
+#      that file EXCEPT one never triggers the excluded rule's marker
+#      (verified for all 14). Partial-application states are thus safe.
+#   4. Full-apply simulation: all rules of a file apply exactly once in a
+#      single sequential pass over pristine input, in file order.
+#
+# file_hint discriminators, each verified present in EXACTLY ONE of the 137
+# chunk-app-initial-*.js files of the reference build:
+#   - "connectionScheduleAvailable"  -> menu chunk (B5). Destructured object
+#     property of the tab-gates bag ({...,connectionScheduleAvailable:b,...})
+#     — property names are not minified.
+#   - "namedDescriptionKey"          -> registry chunk (CDrY). Property of
+#     the tab-metadata registry entries, same chunk that defines the
+#     registry the YV fallback reads — not minified.
+#   - "session-tabs:"                -> persistence chunk (Dwto). The
+#     localStorage key prefix literal of the very persistence layer being
+#     patched (vv=`session-tabs:`) — string literals are not minified, and
+#     storage keys in particular never change (changing them would lose
+#     every user's persisted layout).
+#   WorkspaceTabPanel / EmbeddedSession chunks need no hint: their glob
+#   prefixes are unique per build (exactly one file each).
+#
+# STABLE-ANCHOR RATIONALE (why these literals/properties survive updates):
+#   - Backtick literals `worklog` `new_tab` `campaign` `migration_plan`
+#     `artifacts` `segmentation` `file:` `dta_` are DOMAIN values — tab type
+#     ids and key prefixes flowing over the wire/state. Renaming them breaks
+#     persisted user layouts and the cloud protocol, so they are de-facto
+#     frozen. (They are also string literals, which minifiers never touch.)
+#   - Property names hostEditor, devinId, tab, state, tabType, children,
+#     label, icon, contentClassName, PredefinedTab are either destructured
+#     object keys, JSX props or exported component properties — none are
+#     eligible for renaming by property-unaware minifiers (esbuild/terser
+#     default configs do not mangle properties).
+#   - `dta_` is OUR OWN prefix — constant by construction.
+#   - Syntax skeletons (switch(X.type){case, .filter(x=>...?!1:),
+#     .has(x.type))return!1) are shaped by the source logic, not the
+#     minifier; they survive re-minification as long as the upstream logic
+#     itself is unchanged — which is exactly the failure mode the patcher
+#     WANTS to detect (skip-with-warning rather than corrupt).
+#
+# KNOWN FRAGILE SPOTS (accept and skip on mismatch):
+#   - rule 04 spans the whole destructured ER signature; if upstream adds a
+#     nested object inside `state:{...}` the [^}]* capture fails and the
+#     rule skips — safe, but needs a re-probe.
+#   - rules 01/02 assume the serializer switch is the FIRST statement of the
+#     function; a prepended statement breaks the match — safe skip.
+#   - patterns capture repeated variables once and re-emit them everywhere
+#     (the regex crate has no backreferences to enforce equality). This is
+#     sound because the captured position is the binding site (function
+#     parameter / destructuring target) — the semantically canonical name;
+#     mismatches would only arise from upstream logic changes, which are
+#     precisely the cases that should skip.
+#   - identifier class [A-Za-z_$][A-Za-z0-9_$]{0,3} covers names up to 4
+#     chars; reference-build names are all 1-2 chars. Longer future names
+#     cause a safe skip, not a mispatch.
+# =============================================================================

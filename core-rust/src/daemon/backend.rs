@@ -1,0 +1,192 @@
+//! Backend process supervision: spawn with piped stdio, forward stderr to the
+//! daemon log, route stdout NDJSON lines, restart forever on death with
+//! capped exponential backoff (1s → 2s → 4s → … → 30s).
+
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::mpsc;
+
+use super::manifest::BackendTarget;
+use super::router::Router;
+use super::{dlog, push_message};
+
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// If an incarnation survived at least this long, the backoff resets —
+/// the crash loop detector only punishes rapid crashers.
+const STABLE_UPTIME: Duration = Duration::from_secs(60);
+
+/// Never returns: supervision is forever.
+pub async fn supervise(target: BackendTarget, router: Arc<Router>) {
+    let tab = target.id.clone();
+    let mut backoff = BACKOFF_START;
+
+    loop {
+        let started = Instant::now();
+        match spawn_backend(&target) {
+            Ok(mut child) => {
+                let pid = child.id().unwrap_or(0);
+                dlog!("[backend {tab}] spawned pid {pid}");
+
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                router.set_backend_cmd(&tab, cmd_tx);
+
+                spawn_stdin_writer(tab.clone(), cmd_rx, child.stdin.take().expect("stdin piped"));
+                spawn_stdout_reader(tab.clone(), child.stdout.take().expect("stdout piped"), router.clone());
+                spawn_stderr_forwarder(tab.clone(), child.stderr.take().expect("stderr piped"));
+
+                match child.wait().await {
+                    Ok(status) => dlog!("[backend {tab}] exited with {status}"),
+                    Err(error) => dlog!("[backend {tab}] wait failed: {error}"),
+                }
+                router.clear_backend_cmd(&tab);
+            }
+            Err(error) => {
+                dlog!("[backend {tab}] spawn failed: {error}");
+            }
+        }
+
+        if started.elapsed() >= STABLE_UPTIME {
+            backoff = BACKOFF_START;
+        }
+        dlog!("[backend {tab}] restarting in {}s", backoff.as_secs_f64());
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+fn spawn_backend(target: &BackendTarget) -> std::io::Result<Child> {
+    let mut command = tokio::process::Command::new(&target.program);
+    command
+        .args(&target.args)
+        .current_dir(&target.workdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    // Windows: never let a console window flash for backend processes.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    command.spawn()
+}
+
+/// Owns the backend's stdin; writes NDJSON lines queued by the router.
+fn spawn_stdin_writer(tab: String, mut rx: mpsc::UnboundedReceiver<String>, mut stdin: ChildStdin) {
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            let mut bytes = line.into_bytes();
+            bytes.push(b'\n');
+            if let Err(error) = stdin.write_all(&bytes).await {
+                dlog!("[backend {tab}] stdin write failed (process died?): {error}");
+                break;
+            }
+        }
+        // Dropping stdin closes the pipe — a well-behaved backend exits on EOF.
+    });
+}
+
+/// Reads backend stdout line by line and routes each NDJSON message:
+/// responses (have "id") back to the originating connection, notifications
+/// (have "method") broadcast as pushes to subscribers.
+fn spawn_stdout_reader(tab: String, stdout: ChildStdout, router: Arc<Router>) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => handle_backend_line(&tab, &line, &router),
+                Ok(None) => break, // EOF: process exited
+                Err(error) => {
+                    dlog!("[backend {tab}] stdout read error: {error}");
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn handle_backend_line(tab: &str, line: &str, router: &Arc<Router>) {
+    let line = line.trim_end_matches('\r');
+    if line.trim().is_empty() {
+        return;
+    }
+
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(_) => {
+            // Never log the payload itself — it may be huge or sensitive.
+            dlog!("[backend {tab}] malformed JSON line ({} bytes), ignoring", line.len());
+            return;
+        }
+    };
+    let Value::Object(mut obj) = value else {
+        dlog!("[backend {tab}] non-object message, ignoring");
+        return;
+    };
+
+    if obj.contains_key("id") {
+        // Response: the id is the rewritten one; map it back and deliver
+        // only to the originating connection.
+        let rewritten = obj.get("id").and_then(Value::as_str).map(str::to_string);
+        let Some(rewritten) = rewritten else {
+            dlog!("[backend {tab}] response with non-string id, dropping");
+            return;
+        };
+        match router.take_pending(&rewritten) {
+            Some(pending) => {
+                obj.insert("id".to_string(), pending.original_id);
+                match serde_json::to_string(&Value::Object(obj)) {
+                    Ok(text) => router.send_to_conn(pending.conn_id, text),
+                    Err(error) => dlog!("[router] failed to re-serialize response: {error}"),
+                }
+            }
+            None => {
+                dlog!("[backend {tab}] response for unknown/expired id '{rewritten}', dropping");
+            }
+        }
+    } else if let Some(method) = obj.get("method").and_then(Value::as_str).map(str::to_string) {
+        if method == "ready" {
+            // Optional backend handshake — informational only, never a push.
+            dlog!("[backend {tab}] ready handshake received");
+            return;
+        }
+        // Notification: the method name IS the channel name.
+        let payload = obj.get("params").cloned().unwrap_or(Value::Null);
+        let subscribers = router.subscribers(tab, &method);
+        if subscribers.is_empty() {
+            return;
+        }
+        let message = push_message(tab, &method, payload);
+        for conn_id in subscribers {
+            router.send_to_conn(conn_id, message.clone());
+        }
+    } else {
+        dlog!("[backend {tab}] message with neither id nor method, ignoring");
+    }
+}
+
+/// Forward backend stderr lines into the daemon log, length-capped.
+fn spawn_stderr_forwarder(tab: String, stderr: ChildStderr) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    let capped: String = line.chars().take(500).collect();
+                    dlog!("[backend {tab} stderr] {capped}");
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+    });
+}
