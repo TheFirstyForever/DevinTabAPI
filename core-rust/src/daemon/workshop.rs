@@ -83,6 +83,7 @@ pub fn is_workshop_method(method: &str) -> bool {
             | "workshop.install"
             | "workshop.toggle"
             | "workshop.uninstall"
+            | "workshop.logs"
             | "plugins.listDynamic"
     )
 }
@@ -100,6 +101,7 @@ pub fn handle_rpc(conn_id: u64, id: Value, method: &str, params: Option<&Value>,
             "workshop.install" => install_plugin(&params, router.clone()).await,
             "workshop.toggle" => toggle_plugin(&params, router.clone()).await,
             "workshop.uninstall" => uninstall_plugin(&params, router.clone()).await,
+            "workshop.logs" => read_backend_log(&params),
             "plugins.listDynamic" => list_dynamic().await,
             _ => unreachable!("filtered by is_workshop_method"),
         };
@@ -145,11 +147,22 @@ async fn list_dynamic() -> Result<Value, WorkshopError> {
                 "entry_code": entry_code,
                 "manifest": plugin.manifest.raw,
             })),
-            Err(error) => dlog!(
-                "[workshop] skipping dynamic tab '{}': cannot read {}: {error}",
-                plugin.manifest.id,
-                entry_path.display()
-            ),
+            // Tombstone instead of a silent skip: a momentarily unreadable entry
+            // (editor mid-write, transient lock) must not look like an uninstall —
+            // the frontend would unregister a perfectly alive tab. The error flag
+            // tells the runtime "seen, but not evaluable right now".
+            Err(error) => {
+                dlog!(
+                    "[workshop] dynamic tab '{}' unreadable, sending tombstone: {}: {error}",
+                    plugin.manifest.id,
+                    entry_path.display()
+                );
+                result.push(json!({
+                    "id": plugin.manifest.id,
+                    "error": true,
+                    "manifest": plugin.manifest.raw,
+                }));
+            }
         }
     }
     result.sort_by(|a, b| {
@@ -873,6 +886,37 @@ fn version_key(version: &str) -> Vec<u64> {
             digits.parse::<u64>().unwrap_or(0)
         })
         .collect()
+}
+
+/// `workshop.logs` — the tail of the tee'd backend stderr log. Synchronous by
+/// design: the file is capped at 256 KiB, so the read is trivially cheap.
+fn read_backend_log(params: &Value) -> Result<Value, WorkshopError> {
+    let id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_params("missing string id"))?;
+    validate_plugin_id(id).map_err(invalid_params)?;
+    let plugin = scan_installed_plugins(&tabs_dir())
+        .into_iter()
+        .find(|p| p.manifest.id == id)
+        .ok_or_else(|| workshop_error(format!("plugin '{id}' is not installed")))?;
+    let log_path = plugin.dir.join(super::backend::BACKEND_LOG_FILE);
+    let text = match std::fs::read_to_string(&log_path) {
+        Ok(text) => text,
+        Err(_) => {
+            return Ok(json!({
+                "id": id,
+                "lines": [],
+                "note": "no log yet — the backend has not written to stderr",
+            }));
+        }
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(200);
+    Ok(json!({
+        "id": id,
+        "lines": lines[skip..],
+    }))
 }
 
 pub(crate) fn broadcast_plugins_changed(router: &Router, action: &str, id: &str) {

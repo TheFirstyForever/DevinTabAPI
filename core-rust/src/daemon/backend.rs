@@ -55,7 +55,7 @@ async fn supervise(target: BackendTarget, router: Arc<Router>, mut stop_rx: watc
 
                 spawn_stdin_writer(tab.clone(), cmd_rx, child.stdin.take().expect("stdin piped"));
                 spawn_stdout_reader(tab.clone(), child.stdout.take().expect("stdout piped"), router.clone());
-                spawn_stderr_forwarder(tab.clone(), child.stderr.take().expect("stderr piped"));
+                spawn_stderr_forwarder(tab.clone(), child.stderr.take().expect("stderr piped"), target.workdir.clone());
 
                 let mut stopped_by_request = false;
                 tokio::select! {
@@ -229,15 +229,34 @@ fn handle_backend_line(tab: &str, line: &str, router: &Arc<Router>) {
     }
 }
 
-/// Forward backend stderr lines into the daemon log, length-capped.
-fn spawn_stderr_forwarder(tab: String, stderr: ChildStderr) {
+/// Name of the per-backend log file inside the plugin directory.
+pub(crate) const BACKEND_LOG_FILE: &str = "backend.log";
+/// Cap for the on-disk log: past this size the file is recreated —
+/// backends may log forever, the disk may not.
+const BACKEND_LOG_CAP_BYTES: u64 = 256 * 1024;
+
+/// Forward backend stderr lines into the daemon log (length-capped) and tee
+/// them into `<workdir>/backend.log` so the workshop can show them on demand.
+/// The file survives incarnations — crash output lands before the restart.
+fn spawn_stderr_forwarder(tab: String, stderr: ChildStderr, workdir: std::path::PathBuf) {
     tokio::spawn(async move {
+        let log_path = workdir.join(BACKEND_LOG_FILE);
+        let mut written = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         let mut lines = BufReader::new(stderr).lines();
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
                     let capped: String = line.chars().take(500).collect();
                     dlog!("[backend {tab} stderr] {capped}");
+                    if written > BACKEND_LOG_CAP_BYTES {
+                        let _ = std::fs::remove_file(&log_path);
+                        written = 0;
+                    }
+                    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                        use std::io::Write;
+                        let _ = writeln!(file, "{capped}");
+                        written += capped.len() as u64 + 1;
+                    }
                 }
                 Ok(None) => break,
                 Err(_) => break,
