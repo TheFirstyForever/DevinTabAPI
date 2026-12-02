@@ -9,8 +9,7 @@ A plugin platform that adds a custom-tab extension system to the Devin Desktop E
 - **`core/runtime-inject.js`** — the injected ES5 runtime bridge (~46 KB, zero dependencies) that creates `window.DevinTabAPI` and renders plugin tabs inside the client's own tab strip — including the built-in **Tabs Workshop** system tab for installing and managing plugins without restarting the client;
 - **`core-rust/`** — a Rust crate producing two binaries: `DevinTab.exe` (the tray app) and `devin-tab-cli`, a developer binary that can apply/verify/restore the patches (regex-signature engine, byte-identical to the Python patcher) and run the **daemon** standalone: a WebSocket router that connects tab frontends to per-tab backend processes written in any language;
 - **`docs/daemon-protocol.md`** — the wire protocol specification (single source of truth);
-- **`devin-tab-api.d.ts`** — TypeScript ambient declarations for the whole SDK;
-- **`examples/hello-world-tab/`** — a minimal working plugin.
+- **`devin-tab-api.d.ts`** — TypeScript ambient declarations for the whole SDK.
 
 ## Why this exists
 
@@ -385,7 +384,7 @@ Development helpers in the crate: `validate.py` (signature regression checks aga
 
 ## Writing your own tab
 
-A complete minimal plugin — [`examples/hello-world-tab/plugin.js`](examples/hello-world-tab/plugin.js):
+A complete minimal plugin:
 
 ```js
 (function () {
