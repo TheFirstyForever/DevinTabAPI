@@ -1,6 +1,7 @@
-// === DevinTabAPI runtime bridge — injected by core/patch.py into WorkspaceTabPanel chunk ===
+// === DevinTabAPI runtime bridge — injected into the workspace render-dispatcher chunk ===
 // Provides window.DevinTabAPI.registerTab() for plugin tabs with `dta_` type prefix.
-// Zero dependencies on minified names EXCEPT OR (jsx runtime, verified present in this chunk).
+// Zero dependencies on hardcoded minified jsx namespaces: the patcher rewrites OR.jsx
+// to the dispatcher chunk's actual jsx namespace at injection time.
 // Module-scope names added: DTA_HOST, DevinTabAPI init. Both unique-checked by patcher.
 //
 // The plugin mount context carries 6 API modules: chat, tab, session, ui, rpc, commands.

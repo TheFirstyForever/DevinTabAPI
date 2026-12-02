@@ -1,9 +1,10 @@
 //! Runtime/plugin bundle injection — a port of core/patch.py.
 //!
 //! The bundle (runtime + every plugin, each wrapped in literal ASCII marker
-//! lines) is injected once into the WorkspaceTabPanel chunk immediately
-//! BEFORE the last occurrence of `export{` (rfind semantics). Injected blocks
-//! are wrapped in DTA markers so they can be stripped and refreshed later.
+//! lines) is injected once into the chunk that owns the workspace tab render
+//! dispatcher, immediately BEFORE the last occurrence of `export{` (rfind
+//! semantics). Injected blocks are wrapped in DTA markers so they can be
+//! stripped and refreshed later.
 //!
 //! NOTE ON REFRESH SEMANTICS: like the python reference, every apply strips
 //! the previous injection and re-injects fresh runtime+plugin code, so
@@ -23,6 +24,89 @@ pub const RUNTIME_END: &str = ";// ==== DTA-RUNTIME-END ====";
 pub const PLUGIN_BEGIN_PREFIX: &str = ";// ==== DTA-PLUGIN-BEGIN ";
 pub const PLUGIN_END_PREFIX: &str = ";// ==== DTA-PLUGIN-END ";
 pub const MARKER_SUFFIX: &str = " ====";
+
+/// Stable rendered-string anchor owned by the workspace tab render dispatcher.
+/// In 1.141.x this lives in a large `chunk-app-initial-*` module; older builds
+/// kept the same host logic in WorkspaceTabPanel-adjacent chunks.
+pub const RENDER_DISPATCHER_HINT: &str = "sessionTabs.childComputerNotRunning";
+
+fn is_legacy_tab_host_name(name: &str) -> bool {
+    name.starts_with("chunk-WorkspaceTabPanel-") || name.starts_with("chunk-WorkspaceTabRoot-")
+}
+
+fn is_runtime_target_candidate_name(name: &str) -> bool {
+    name.starts_with("chunk-app-initial-") || is_legacy_tab_host_name(name)
+}
+
+/// Locate the chunk that owns the workspace render dispatcher. The filename
+/// hash changes every client build, while the dispatcher's localized fallback
+/// string is a stable content anchor.
+pub fn find_runtime_target(assets: &Path) -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(assets) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".js") || !is_runtime_target_candidate_name(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(contents) = read_universal(&path) {
+                if contents.contains(RENDER_DISPATCHER_HINT) {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
+    candidates.sort();
+
+    match candidates.len() {
+        1 => Ok(candidates.into_iter().next().unwrap()),
+        0 => Err("render dispatcher chunk not found".to_string()),
+        n => Err(format!("{n} render dispatcher chunks, need exactly 1")),
+    }
+}
+
+pub fn runtime_bundle_injected(assets: &Path) -> bool {
+    match find_runtime_target(assets) {
+        Ok(path) => read_universal(&path)
+            .map(|contents| contents.contains(RUNTIME_BEGIN))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Remove stale runtime copies from the old WorkspaceTabPanel/Root targets.
+/// This is especially important after a target migration: without the sweep,
+/// an unused legacy chunk can retain a full second copy of runtime+plugins.
+fn strip_legacy_runtime_copies(assets: &Path) -> Result<(), String> {
+    let entries = match fs::read_dir(assets) {
+        Ok(entries) => entries,
+        Err(error) => return Err(format!("assets read error: {error}")),
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".js") || !is_legacy_tab_host_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let contents = match read_universal(&path) {
+            Ok(contents) => contents,
+            Err(error) => return Err(format!("read error in {name}: {error}")),
+        };
+        let stripped = strip_injected(&contents);
+        if stripped == contents {
+            continue;
+        }
+        if let Err(error) = backup::backup_once(&path) {
+            return Err(format!("backup failed in {name}: {error}"));
+        }
+        if let Err(error) = write_text_mode(&path, &stripped) {
+            return Err(format!("write error in {name}: {error}"));
+        }
+    }
+    Ok(())
+}
 
 /// Scan `<project>/plugins/*/`, reading the entry filename from each plugin's
 /// `devin-tab.json` manifest (`entry` field, fallback `plugin.js`), in
@@ -98,12 +182,7 @@ pub fn plugin_types_render(project_root: &Path) -> String {
 /// Layout (LF in memory; CRLF conversion happens at file-write time):
 ///   \n;// ==== DTA-RUNTIME-BEGIN ====\n<runtime>\n;// ==== DTA-RUNTIME-END ====\n
 ///   \n;// ==== DTA-PLUGIN-BEGIN <name> ====\n<code>\n;// ==== DTA-PLUGIN-END <name> ====\n
-pub fn plugin_bundle(project_root: &Path) -> Result<String, String> {
-    let runtime_file = project_root.join("core").join("runtime-inject.js");
-    let runtime = match read_universal(&runtime_file) {
-        Ok(contents) => contents.trim().to_string(),
-        Err(_) => return Err("runtime-inject.js not found".to_string()),
-    };
+fn plugin_bundle_with_runtime(project_root: &Path, runtime: String) -> Result<String, String> {
     if runtime.is_empty() {
         return Err("runtime-inject.js not found".to_string());
     }
@@ -118,6 +197,15 @@ pub fn plugin_bundle(project_root: &Path) -> Result<String, String> {
         ));
     }
     Ok(bundle)
+}
+
+pub fn plugin_bundle(project_root: &Path) -> Result<String, String> {
+    let runtime_file = project_root.join("core").join("runtime-inject.js");
+    let runtime = match read_universal(&runtime_file) {
+        Ok(contents) => contents.trim().to_string(),
+        Err(_) => return Err("runtime-inject.js not found".to_string()),
+    };
+    plugin_bundle_with_runtime(project_root, runtime)
 }
 
 /// Remove everything between DTA marker pairs (runtime + plugins).
@@ -176,43 +264,20 @@ pub enum BundleOutcome {
     Skipped(String),
 }
 
-/// Inject the runtime+plugins bundle before the last `export{` of the
-/// WorkspaceTabPanel chunk. Returns the outcome plus the target file.
+/// Inject the runtime+plugins bundle before the last `export{` of the chunk
+/// that owns the workspace render dispatcher. Returns the outcome plus the
+/// target file.
 pub fn inject_runtime_bundle(
     assets: &Path,
     project_root: &Path,
 ) -> (BundleOutcome, Option<PathBuf>) {
-    // Resolve the WorkspaceTabPanel chunk by glob — exactly one per build.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(assets) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("chunk-WorkspaceTabPanel-") && name.ends_with(".js") {
-                candidates.push(entry.path());
-            }
-        }
+    if let Err(error) = strip_legacy_runtime_copies(assets) {
+        return (BundleOutcome::Skipped(error), None);
     }
-    candidates.sort();
 
-    let path = match candidates.len() {
-        1 => candidates.into_iter().next().unwrap(),
-        0 => {
-            return (
-                BundleOutcome::Skipped("WorkspaceTabPanel chunk not found".to_string()),
-                None,
-            )
-        }
-        n => {
-            return (
-                BundleOutcome::Skipped(format!("{n} WorkspaceTabPanel chunks, need exactly 1")),
-                None,
-            )
-        }
-    };
-
-    let bundle = match plugin_bundle(project_root) {
-        Ok(bundle) => bundle,
-        Err(error) => return (BundleOutcome::Skipped(error), Some(path)),
+    let path = match find_runtime_target(assets) {
+        Ok(path) => path,
+        Err(error) => return (BundleOutcome::Skipped(error), None),
     };
 
     let contents = match read_universal(&path) {
@@ -223,6 +288,48 @@ pub fn inject_runtime_bundle(
                 Some(path),
             )
         }
+    };
+
+    // The runtime is bundled independently of the client and historically used
+    // the old chunk's `OR` jsx namespace. The patched dispatcher already knows
+    // the real namespace of this build, so reuse that instead of hardcoding a
+    // minified identifier. If rule 04 was not applied, there is no safe way to
+    // render the host — fail closed instead of injecting a broken runtime.
+    let jsx_regex = regex::Regex::new(
+        r"\(0,([A-Za-z_$][A-Za-z0-9_$]{0,3})\.jsx\)\(window\.__DTA_HOST",
+    )
+    .expect("dispatcher jsx namespace regex must compile");
+    let jsx_namespace = match jsx_regex
+        .captures(&contents)
+        .and_then(|captures| captures.get(1))
+        .map(|capture| capture.as_str().to_string())
+    {
+        Some(namespace) => namespace,
+        None => {
+            return (
+                BundleOutcome::Skipped(
+                    "render dispatcher jsx namespace not found (rule 04 not applied?)".to_string(),
+                ),
+                Some(path),
+            )
+        }
+    };
+
+    let runtime_file = project_root.join("core").join("runtime-inject.js");
+    let runtime = match read_universal(&runtime_file) {
+        Ok(contents) => contents
+            .trim()
+            .replace("OR.jsx", &format!("{jsx_namespace}.jsx")),
+        Err(_) => {
+            return (
+                BundleOutcome::Skipped("runtime-inject.js not found".to_string()),
+                Some(path),
+            )
+        }
+    };
+    let bundle = match plugin_bundle_with_runtime(project_root, runtime) {
+        Ok(bundle) => bundle,
+        Err(error) => return (BundleOutcome::Skipped(error), Some(path)),
     };
 
     // Always strip+reinject: strip_injected consumes the separator newlines

@@ -197,17 +197,7 @@ fn resolve_project_root() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 fn bundle_injected(assets: &Path) -> bool {
-    if let Ok(entries) = std::fs::read_dir(assets) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("chunk-WorkspaceTabPanel-") && name.ends_with(".js") {
-                if let Ok(contents) = crate::patcher::read_universal(&entry.path()) {
-                    return contents.contains(bundle::RUNTIME_BEGIN);
-                }
-            }
-        }
-    }
-    false
+    bundle::runtime_bundle_injected(assets)
 }
 
 /// Assess the client: (needs_patch, signature_failures).
@@ -764,10 +754,15 @@ fn restore_original_client() {
             }
         }
     }
+    if let Ok(path) = bundle::find_runtime_target(&assets) {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
     if let Ok(entries) = std::fs::read_dir(&assets) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("chunk-WorkspaceTabPanel-") && name.ends_with(".js") {
+            if (name.starts_with("chunk-WorkspaceTabPanel-") || name.starts_with("chunk-WorkspaceTabRoot-")) && name.ends_with(".js") {
                 let path = entry.path();
                 if !files.contains(&path) {
                     files.push(path);

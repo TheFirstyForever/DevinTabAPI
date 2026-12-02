@@ -179,10 +179,15 @@ fn restore_command(cli: &Cli) -> Result<()> {
             }
         }
     }
+    if let Ok(path) = bundle::find_runtime_target(&assets) {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
     if let Ok(entries) = std::fs::read_dir(&assets) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("chunk-WorkspaceTabPanel-") && name.ends_with(".js") {
+            if (name.starts_with("chunk-WorkspaceTabPanel-") || name.starts_with("chunk-WorkspaceTabRoot-")) && name.ends_with(".js") {
                 let path = entry.path();
                 if !files.contains(&path) {
                     files.push(path);
@@ -302,23 +307,14 @@ fn status_command(cli: &Cli) -> Result<()> {
     }
 
     // Bundle injection state.
-    if let Ok(entries) = std::fs::read_dir(&assets) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("chunk-WorkspaceTabPanel-") && name.ends_with(".js") {
-                if let Ok(contents) = patcher::read_universal(&entry.path()) {
-                    println!(
-                        "  runtime bundle: {}",
-                        if contents.contains(bundle::RUNTIME_BEGIN) {
-                            "injected"
-                        } else {
-                            "not injected"
-                        }
-                    );
-                }
-            }
+    println!(
+        "  runtime bundle: {}",
+        if bundle::runtime_bundle_injected(&assets) {
+            "injected"
+        } else {
+            "not injected"
         }
-    }
+    );
 
     Ok(())
 }

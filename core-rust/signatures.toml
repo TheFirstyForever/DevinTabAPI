@@ -75,10 +75,15 @@
 #   no trailing comma). Empty list -> empty string. This mirrors
 #   kt_replacement() in core/patch.py exactly.
 #
-# 15th PATCH POINT — BUNDLE INJECTION (not a regex rule, documented here):
-#   the runtime+plugins bundle is injected once into the WorkspaceTabPanel
-#   chunk immediately BEFORE the last occurrence of the ASCII token
-#   "export{" (rfind semantics). Bundle layout:
+# 17th PATCH POINT — BUNDLE INJECTION (not a regex rule, documented here):
+#   the runtime+plugins bundle is injected once into the unique chunk owning
+#   the workspace render dispatcher (content anchor:
+#   "sessionTabs.childComputerNotRunning"; in 1.141.x a chunk-app-initial-*
+#   file, not the legacy WorkspaceTabPanel/Root chunks), immediately BEFORE
+#   the last occurrence of the ASCII token "export{" (rfind semantics).
+#   The injector extracts the dispatcher's real minified jsx namespace from
+#   patched rule 04 and rewrites the runtime's portable OR.jsx references to
+#   that namespace. Bundle layout:
 #       \n;// ==== DTA-RUNTIME-BEGIN ====\n<runtime>\n;// ==== DTA-RUNTIME-END ====\n
 #       \n;// ==== DTA-PLUGIN-BEGIN <name> ====\n<code>\n;// ==== DTA-PLUGIN-END <name> ====\n
 #   Idempotency/refresh: before injecting, strip everything between the
@@ -100,7 +105,7 @@
 id = "01_key_serializer_menu"
 description = "Key serializer prefix rule in the menu chunk: dta_ types serialize to themselves"
 file_glob = "chunk-app-initial-*.js"
-file_hint = "connectionScheduleAvailable"
+file_hint = "routeDevinId"
 pattern = '''function (?P<ser>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\{switch\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\{case`worklog`'''
 replacement_template = '''function ${ser}(${arg}){if(${arg}.type.startsWith(`dta_`))return ${arg}.type;switch(${arg}.type){case`worklog`'''
 marker = '''type\.startsWith\(`dta_`\)\)return [A-Za-z_$][A-Za-z0-9_$]{0,3}\.type;switch'''
@@ -147,9 +152,10 @@ enabled = true
 [[rule]]
 id = "04_render_dispatcher"
 description = "Workspace render dispatcher: prefix-dispatch dta_ types to window.__DTA_HOST"
-file_glob = "chunk-WorkspaceTabPanel-*.js"
-pattern = '''function (?P<er>[A-Za-z_$][A-Za-z0-9_$]{0,3})\(\{tab:(?P<tab>[A-Za-z_$][A-Za-z0-9_$]{0,3}),devinId:(?P<dev>[A-Za-z_$][A-Za-z0-9_$]{0,3}),state:\{(?P<statebody>[^}]*)\}\}\)\{let (?P<helper>[A-Za-z_$][A-Za-z0-9_$]{0,3})=\((?P<p1>[A-Za-z_$][A-Za-z0-9_$]{0,3}),(?P<p2>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)=>\(0,(?P<jsx>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.jsx\)\((?P<comp>[A-Za-z_$][A-Za-z0-9_$]{0,3}),\{tabType:(?P<p3>[A-Za-z_$][A-Za-z0-9_$]{0,3}),children:(?P<p4>[A-Za-z_$][A-Za-z0-9_$]{0,3})\}\);switch\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\{case`worklog`'''
-replacement_template = '''function ${er}({tab:${tab},devinId:${dev},state:{${statebody}}}){let ${helper}=(${p1},${p2})=>(0,${jsx}.jsx)(${comp},{tabType:${p3},children:${p4}});if(${tab}.type.startsWith(`dta_`))return ${helper}(${tab}.type,(0,${jsx}.jsx)(window.__DTA_HOST,{tabType:${tab}.type,devinId:${dev}}));switch(${tab}.type){case`worklog`'''
+file_glob = "chunk-app-initial-*.js"
+file_hint = "sessionTabs.childComputerNotRunning"
+pattern = '''function (?P<er>[A-Za-z_$][A-Za-z0-9_$]{0,3})\(\{tab:(?P<tab>[A-Za-z_$][A-Za-z0-9_$]{0,3}),devinId:(?P<dev>[A-Za-z_$][A-Za-z0-9_$]{0,3}),state:\{(?P<statebody>[^}]*)\}\}\)\{let (?P<prehelper>[A-Za-z0-9_$ ,()&!=]+?),(?P<helper>[A-Za-z_$][A-Za-z0-9_$]{0,3})=\((?P<p1>[A-Za-z_$][A-Za-z0-9_$]{0,3}),(?P<p2>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)=>\(0,(?P<jsx>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.jsx\)\((?P<comp>[A-Za-z_$][A-Za-z0-9_$]{0,3}),\{tabType:(?P<p3>[A-Za-z_$][A-Za-z0-9_$]{0,3}),children:(?P<p4>[A-Za-z_$][A-Za-z0-9_$]{0,3})\}\);switch\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\{case`worklog`'''
+replacement_template = '''function ${er}({tab:${tab},devinId:${dev},state:{${statebody}}}){let ${prehelper},${helper}=(${p1},${p2})=>(0,${jsx}.jsx)(${comp},{tabType:${p3},children:${p4}});if(${tab}.type.startsWith(`dta_`))return ${helper}(${tab}.type,window.__DTA_HOST?(0,${jsx}.jsx)(window.__DTA_HOST,{tabType:${tab}.type,devinId:${dev}}):null);switch(${tab}.type){case`worklog`'''
 marker = '''__DTA_HOST'''
 enabled = true
 
@@ -167,7 +173,7 @@ enabled = true
 id = "05_menu_catalog_types"
 description = "Static menu type array: append plugin types inside the literal, expose array as window.__dtaKt"
 file_glob = "chunk-app-initial-*.js"
-file_hint = "connectionScheduleAvailable"
+file_hint = "routeDevinId"
 pattern = '''(?P<arr>[A-Za-z_$][A-Za-z0-9_$]{0,3})=\[(?P<items>(?:`[a-z_0-9]+`,)*`campaign`,`migration_plan`,`artifacts`)\]'''
 replacement_template = '''${arr}=[${items}${plugin_types}],window.__dtaKt=${arr},window.DevinTabAPI&&window.DevinTabAPI.__flushKt&&window.DevinTabAPI.__flushKt()'''
 marker = '''window\.__dtaKt='''
@@ -185,7 +191,7 @@ file_glob = "chunk-EmbeddedSession-*.js"
 pattern = '''function (?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\{return (?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\}'''
 replacement_template = '''function ${fn}(${arg}){return ${set}.has(${arg})||typeof ${arg}===`string`&&${arg}.startsWith(`dta_`)}'''
 marker = '''===`string`&&[A-Za-z_$][A-Za-z0-9_$]{0,3}\.startsWith\(`dta_`\)'''
-enabled = true
+enabled = false
 
 # --- 6. Registry fallback --------------------------------------------------------
 # mv() resolves tab metadata (label/icon) through the yv registry:
@@ -216,7 +222,8 @@ enabled = true
 [[rule]]
 id = "08_menu_type_filter"
 description = "Add-tab menu filter: let dta_ types pass the first-ternary gate"
-file_glob = "chunk-EmbeddedSession-*.js"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "hostEditorAvailable"
 pattern = '''(?P<arr>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.filter\((?P<farg>[A-Za-z_$][A-Za-z0-9_$]{0,3})=>!(?P<cloud>[A-Za-z_$][A-Za-z0-9_$]{0,3})&&!(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\?!1:[A-Za-z_$][A-Za-z0-9_$]{0,3}===`segmentation`'''
 replacement_template = '''${arr}.filter(${farg}=>!${cloud}&&!${set}.has(${farg})&&!${farg}.startsWith(`dta_`)?!1:${farg}===`segmentation`'''
 marker = '''startsWith\(`dta_`\)\?!1:'''
@@ -239,7 +246,7 @@ file_glob = "chunk-EmbeddedSession-*.js"
 pattern = '''\):(?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\?\(0,(?P<jsx>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.jsx\)\((?P<ns>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.PredefinedTab'''
 replacement_template = '''):${fn}(${arg})&&!${arg}.startsWith(`dta_`)?(0,${jsx}.jsx)(${ns}.PredefinedTab'''
 marker = '''startsWith\(`dta_`\)\?\(0,'''
-enabled = true
+enabled = false
 
 # --- 9. Persistence whitelist (4 rules) ------------------------------------------
 # The session-tabs persistence layer (localStorage key prefix `session-tabs:`)
@@ -305,7 +312,8 @@ enabled = true
 [[rule]]
 id = "14_visibility_filter"
 description = "Tab strip visibility filter: never veto dta_ tab types"
-file_glob = "chunk-EmbeddedSession-*.js"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "hostEditorAvailable"
 pattern = '''function (?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3}),\{hostEditor:(?P<he>[A-Za-z_$][A-Za-z0-9_$]{0,3})\}\)\{return [A-Za-z_$][A-Za-z0-9_$]{0,3}&&(?P<hf>[A-Za-z_$][A-Za-z0-9_$]{0,3})\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\?!1:!(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\.type\)\}'''
 replacement_template = '''function ${fn}(${arg},{hostEditor:${he}}){if(${arg}.type.startsWith(`dta_`))return!1;return ${he}&&${hf}(${arg})?!1:!${set}.has(${arg}.type)}'''
 marker = '''type\.startsWith\(`dta_`\)\)return!1'''
