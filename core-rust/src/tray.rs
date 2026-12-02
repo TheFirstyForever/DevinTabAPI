@@ -44,6 +44,20 @@ mod win32 {
         pub fn GetCurrentProcess() -> *mut c_void;
         pub fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
         pub fn GetLastError() -> u32;
+        pub fn GetLocalTime(time: *mut SystemTime);
+    }
+
+    // SYSTEMTIME, repr(C) reproduces the Win32 layout exactly.
+    #[repr(C)]
+    pub struct SystemTime {
+        pub year: u16,
+        pub month: u16,
+        pub day_of_week: u16,
+        pub day: u16,
+        pub hour: u16,
+        pub minute: u16,
+        pub second: u16,
+        pub milliseconds: u16,
     }
 
     pub const MB_YESNO: u32 = 0x4;
@@ -149,8 +163,67 @@ enum Health {
     Busy,
 }
 
+/// Signature-verification state shown as a dedicated tray menu line. The
+/// verify pass itself never modifies anything — it is the read-only
+/// PatchEngine::verify check shared with the CLI `verify` command.
+#[derive(Clone)]
+enum VerifyState {
+    /// The tray just started; no verify pass has completed yet.
+    Pending,
+    /// A verify pass completed. `failed` pairs the rule id with the status
+    /// it ended in — everything is healthy when the list is empty.
+    Done { total: usize, failed: Vec<(String, String)> },
+    /// Verification could not run at all (no client, no signatures).
+    Unavailable(String),
+}
+
+/// Menu labels stay compact: the numeric prefix of a rule id ("04" out of
+/// "04_render_dispatcher") is enough to point at the rule in signatures.toml.
+fn short_rule_id(id: &str) -> &str {
+    match id.split_once('_') {
+        Some((head, _)) if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => id,
+    }
+}
+
+fn verify_menu_text(state: &VerifyState) -> String {
+    match state {
+        VerifyState::Pending => "verify: not run yet".to_string(),
+        VerifyState::Unavailable(reason) => format!("verify: n/a ({reason})"),
+        VerifyState::Done { total, failed } => {
+            if failed.is_empty() {
+                format!("verify: OK ({total} rules)")
+            } else {
+                let ids: Vec<&str> = failed.iter().map(|(id, _)| short_rule_id(id)).collect();
+                format!("verify: broken — rules {}", ids.join(", "))
+            }
+        }
+    }
+}
+
+/// The log carries the full rule ids plus their end statuses — the exact
+/// detail needed to repair a signature after a client update.
+fn verify_log_text(state: &VerifyState) -> String {
+    match state {
+        VerifyState::Pending => "[verify] not run yet".to_string(),
+        VerifyState::Unavailable(reason) => format!("[verify] unavailable: {reason}"),
+        VerifyState::Done { total, failed } => {
+            if failed.is_empty() {
+                format!("[verify] OK ({total} rules)")
+            } else {
+                let entries: Vec<String> = failed
+                    .iter()
+                    .map(|(id, status)| format!("{id} ({status})"))
+                    .collect();
+                format!("[verify] broken — {}", entries.join(", "))
+            }
+        }
+    }
+}
+
 struct Shared {
     health: Health,
+    verify: VerifyState,
     patched_note: bool,
 }
 
@@ -193,6 +266,46 @@ fn resolve_project_root() -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// Tray log: %APPDATA%\DevinTab\tray.log, local-time stamped lines
+// ---------------------------------------------------------------------------
+
+fn log_path() -> PathBuf {
+    app_data_dir().join("tray.log")
+}
+
+/// Append one local-time stamped line to the tray log. All failures are
+/// soft: the log is a diagnostic aid, never a reason to disturb the user.
+fn log_line(message: &str) {
+    let mut time: win32::SystemTime = unsafe { std::mem::zeroed() };
+    unsafe { win32::GetLocalTime(&mut time) };
+    let line = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}\n",
+        time.year, time.month, time.day, time.hour, time.minute, time.second, message
+    );
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path())
+    else {
+        return;
+    };
+    use std::io::Write;
+    let _ = file.write_all(line.as_bytes());
+}
+
+/// Called once at startup: a log that grew past 1 MiB is reset rather than
+/// rotated — the events here are rare (client updates, manual re-applies),
+/// so anything that large is a runaway loop and the tail is what matters.
+fn init_log() {
+    if let Ok(meta) = std::fs::metadata(log_path()) {
+        if meta.len() > 1024 * 1024 {
+            let _ = std::fs::write(log_path(), "");
+        }
+    }
+    log_line("[tray] started");
+}
+
+// ---------------------------------------------------------------------------
 // Patch orchestration (quiet, no stdout — tray has no console)
 // ---------------------------------------------------------------------------
 
@@ -200,15 +313,26 @@ fn bundle_injected(assets: &Path) -> bool {
     bundle::runtime_bundle_injected(assets)
 }
 
-/// Assess the client: (needs_patch, signature_failures).
-fn assess(assets: &Path, rules: &[crate::signatures::Rule]) -> (bool, usize) {
+/// One read-only verify pass over the client assets:
+/// (needs_patch, total_rules, failures as (rule id, status) pairs).
+fn inspect(assets: &Path, rules: &[crate::signatures::Rule]) -> (bool, usize, Vec<(String, String)>) {
     let reports = PatchEngine::verify(rules, assets);
-    let failures = reports.iter().filter(|report| report.is_failure()).count();
+    let failed: Vec<(String, String)> = reports
+        .iter()
+        .filter(|report| report.is_failure())
+        .map(|report| (report.rule_id.clone(), report.status.to_string()))
+        .collect();
     let pristine_hit = reports
         .iter()
         .any(|report| report.status == RuleStatus::Found);
     let needs_patch = pristine_hit || !bundle_injected(assets);
-    (needs_patch, failures)
+    (needs_patch, reports.len(), failed)
+}
+
+/// Assess the client: (needs_patch, signature_failures).
+fn assess(assets: &Path, rules: &[crate::signatures::Rule]) -> (bool, usize) {
+    let (needs, _, failed) = inspect(assets, rules);
+    (needs, failed.len())
 }
 
 fn quiet_apply(rules: &[crate::signatures::Rule], assets: &Path, project_root: &Path) {
@@ -270,17 +394,41 @@ fn load_signatures_from_str(text: &str) -> Result<Vec<crate::signatures::Rule>, 
         .map_err(|error| format!("parse: {error}"))
 }
 
-/// The full maintenance pass. Returns the resulting health state plus
-/// whether the client files were changed (caller may need to restart Devin).
-fn maintain_patch(allow_ota: bool, suppress_until: &Arc<AtomicU64>) -> (Health, bool) {
+/// Outcome of one maintenance pass: the resulting health state, whether the
+/// client files were changed (caller may need to restart Devin), and the
+/// signature-verification state for the tray menu indicator and the log.
+struct Maintenance {
+    health: Health,
+    changed: bool,
+    verify: VerifyState,
+}
+
+/// The full maintenance pass. The verify state the user sees is the pass
+/// taken AFTER any re-patch: it reflects the final on-disk reality, and a
+/// broken signature stays broken across the re-patch (the patcher skips
+/// rules whose pattern no longer matches), so post-patch verification can
+/// never mask a signature failure — it can only confirm the repair.
+fn maintain_patch(allow_ota: bool, suppress_until: &Arc<AtomicU64>) -> Maintenance {
     let assets = match find_assets_dir(None) {
         Ok(assets) => assets,
-        Err(_) => return (Health::ClientMissing, false),
+        Err(_) => {
+            return Maintenance {
+                health: Health::ClientMissing,
+                changed: false,
+                verify: VerifyState::Unavailable("client not found".to_string()),
+            }
+        }
     };
     let project_root = resolve_project_root();
     let rules = match load_signatures(None) {
         Ok(rules) => rules,
-        Err(_) => return (Health::NeedsSignatureUpdate, false),
+        Err(_) => {
+            return Maintenance {
+                health: Health::NeedsSignatureUpdate,
+                changed: false,
+                verify: VerifyState::Unavailable("signatures not loadable".to_string()),
+            }
+        }
     };
 
     let suppress = |until: &Arc<AtomicU64>| {
@@ -289,42 +437,89 @@ fn maintain_patch(allow_ota: bool, suppress_until: &Arc<AtomicU64>) -> (Health, 
     };
 
     let mut changed = false;
-    let (needs, _) = assess(&assets, &rules);
+    let (needs, _, _) = inspect(&assets, &rules);
     if needs {
         suppress(suppress_until);
         quiet_apply(&rules, &assets, &project_root);
         changed = true;
     }
 
-    let (_, failures) = assess(&assets, &rules);
-    if failures == 0 {
-        return (Health::Active, changed);
+    let (_, total, failed) = inspect(&assets, &rules);
+    let verify = VerifyState::Done {
+        total,
+        failed: failed.clone(),
+    };
+    if failed.is_empty() {
+        return Maintenance {
+            health: Health::Active,
+            changed,
+            verify,
+        };
     }
 
     if !allow_ota {
-        return (Health::NeedsSignatureUpdate, changed);
+        return Maintenance {
+            health: Health::NeedsSignatureUpdate,
+            changed,
+            verify,
+        };
     }
 
     // Signature mismatch: try the OTA refresh once.
     let ota_path = match download_signatures() {
         Ok(path) => path,
-        Err(_) => return (Health::NeedsSignatureUpdate, changed),
+        Err(_) => {
+            return Maintenance {
+                health: Health::NeedsSignatureUpdate,
+                changed,
+                verify,
+            }
+        }
     };
     let ota_rules = match load_signatures(Some(&ota_path)) {
         Ok(rules) => rules,
-        Err(_) => return (Health::NeedsSignatureUpdate, changed),
+        Err(_) => {
+            return Maintenance {
+                health: Health::NeedsSignatureUpdate,
+                changed,
+                verify,
+            }
+        }
     };
 
     suppress(suppress_until);
     quiet_apply(&ota_rules, &assets, &project_root);
     changed = true;
 
-    let (_, failures_after) = assess(&assets, &ota_rules);
-    if failures_after == 0 {
-        (Health::Active, changed)
-    } else {
-        (Health::NeedsSignatureUpdate, changed)
+    let (_, total_after, failed_after) = inspect(&assets, &ota_rules);
+    Maintenance {
+        health: if failed_after.is_empty() {
+            Health::Active
+        } else {
+            Health::NeedsSignatureUpdate
+        },
+        changed,
+        verify: VerifyState::Done {
+            total: total_after,
+            failed: failed_after,
+        },
     }
+}
+
+/// Store a maintenance outcome into the shared state, append its verify
+/// result to the tray log and ask the UI thread to re-render the menu.
+fn apply_outcome(
+    outcome: Maintenance,
+    shared: &Arc<Mutex<Shared>>,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    {
+        let mut shared = shared.lock().unwrap();
+        shared.health = outcome.health;
+        shared.verify = outcome.verify.clone();
+    }
+    log_line(&verify_log_text(&outcome.verify));
+    let _ = proxy.send_event(UserEvent::RefreshStatus);
 }
 
 // ---------------------------------------------------------------------------
@@ -471,9 +666,11 @@ pub fn run() {
         return; // another tray is already running — exit silently
     }
     setup_job_object();
+    init_log();
 
     let shared = Arc::new(Mutex::new(Shared {
         health: Health::Busy,
+        verify: VerifyState::Pending,
         patched_note: false,
     }));
     let suppress_until = Arc::new(AtomicU64::new(0));
@@ -490,6 +687,7 @@ pub fn run() {
 
     // --- menu ---
     let status_item = MenuItem::new("Status: starting…", false, None);
+    let verify_item = MenuItem::new("verify: not run yet", false, None);
     let reapply_item = MenuItem::new("Re-apply Patch && Check Signatures", true, None);
     let open_tabs_item = MenuItem::new("Open Tabs Directory", true, None);
     let restore_item = MenuItem::new("Restore Original Client (Unpatch)", true, None);
@@ -499,6 +697,7 @@ pub fn run() {
 
     let menu = Menu::new();
     let _ = menu.append(&status_item);
+    let _ = menu.append(&verify_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&reapply_item);
     let _ = menu.append(&open_tabs_item);
@@ -565,8 +764,9 @@ pub fn run() {
                     );
                     if answer == win32::IDYES {
                         stop_devin_client();
-                        let (health, changed) = maintain_patch(true, &suppress_until);
-                        shared.lock().unwrap().health = health;
+                        let outcome = maintain_patch(true, &suppress_until);
+                        let changed = outcome.changed;
+                        apply_outcome(outcome, &shared, &proxy);
                         if changed {
                             start_devin_client();
                         }
@@ -575,23 +775,31 @@ pub fn run() {
                         // so the menu reflects reality instead of "working…".
                         if let Ok(assets) = find_assets_dir(None) {
                             if let Ok(rules) = load_signatures(None) {
-                                let (_, failures) = assess(&assets, &rules);
-                                shared.lock().unwrap().health = if failures == 0 {
-                                    Health::Active
-                                } else {
-                                    Health::NeedsSignatureUpdate
-                                };
+                                let (_, total, failed) = inspect(&assets, &rules);
+                                {
+                                    let mut shared = shared.lock().unwrap();
+                                    shared.health = if failed.is_empty() {
+                                        Health::Active
+                                    } else {
+                                        Health::NeedsSignatureUpdate
+                                    };
+                                    shared.verify = VerifyState::Done {
+                                        total,
+                                        failed: failed.clone(),
+                                    };
+                                }
+                                log_line(&verify_log_text(&VerifyState::Done { total, failed }));
                             }
                         }
+                        let _ = proxy.send_event(UserEvent::RefreshStatus);
                     }
                 } else {
                     // Silent maintenance: patch whatever is missing without
                     // disturbing a running client (it picks the patch up on
                     // its next restart).
-                    let (health, _changed) = maintain_patch(true, &suppress_until);
-                    shared.lock().unwrap().health = health;
+                    let outcome = maintain_patch(true, &suppress_until);
+                    apply_outcome(outcome, &shared, &proxy);
                 }
-                let _ = proxy.send_event(UserEvent::RefreshStatus);
             })
             .ok();
     }
@@ -610,9 +818,12 @@ pub fn run() {
                 let shared = shared.clone();
                 let proxy = proxy.clone();
                 std::thread::spawn(move || {
-                    let (health, _changed) = maintain_patch(true, &suppress);
-                    shared.lock().unwrap().health = health;
-                    let _ = proxy.send_event(UserEvent::RefreshStatus);
+                    // One burst of client-file changes (a self-update wiping
+                    // the patch) produces exactly one maintenance pass, and
+                    // its final verify state lands in the menu and the log.
+                    log_line("[watcher] asset change burst — verifying signatures");
+                    let outcome = maintain_patch(true, &suppress);
+                    apply_outcome(outcome, &shared, &proxy);
                 });
             })
             .ok()
@@ -623,8 +834,11 @@ pub fn run() {
     // --- status rendering ---
     let render_status = {
         let shared = shared.clone();
-        move |status_item: &MenuItem| {
-            let health = shared.lock().unwrap().health;
+        move |status_item: &MenuItem, verify_item: &MenuItem| {
+            let (health, verify) = {
+                let shared = shared.lock().unwrap();
+                (shared.health, shared.verify.clone())
+            };
             let text = match health {
                 Health::Active => format!("Status: Active ({} tabs)", count_tabs()),
                 Health::NeedsSignatureUpdate => "Status: Needs Signature Update".to_string(),
@@ -632,6 +846,7 @@ pub fn run() {
                 Health::Busy => "Status: working…".to_string(),
             };
             status_item.set_text(text);
+            verify_item.set_text(verify_menu_text(&verify));
         }
     };
 
@@ -653,7 +868,7 @@ pub fn run() {
         };
 
         match user_event {
-            UserEvent::RefreshStatus => render_status(&status_item),
+            UserEvent::RefreshStatus => render_status(&status_item, &verify_item),
 
             UserEvent::Menu(menu_event) => {
                 let id = menu_event.id;
@@ -667,9 +882,8 @@ pub fn run() {
                     let suppress = suppress_until.clone();
                     let proxy = proxy_loop.clone();
                     std::thread::spawn(move || {
-                        let (health, _) = maintain_patch(true, &suppress);
-                        shared.lock().unwrap().health = health;
-                        let _ = proxy.send_event(UserEvent::RefreshStatus);
+                        let outcome = maintain_patch(true, &suppress);
+                        apply_outcome(outcome, &shared, &proxy);
                     });
                 } else if id == open_tabs_id {
                     let dir = tabs_dir();
@@ -688,12 +902,20 @@ pub fn run() {
                         // explicitly asked for the original client).
                         if let Ok(assets) = find_assets_dir(None) {
                             if let Ok(rules) = load_signatures(None) {
-                                let (_, failures) = assess(&assets, &rules);
-                                shared.lock().unwrap().health = if failures == 0 {
-                                    Health::Active
-                                } else {
-                                    Health::NeedsSignatureUpdate
-                                };
+                                let (_, total, failed) = inspect(&assets, &rules);
+                                {
+                                    let mut shared = shared.lock().unwrap();
+                                    shared.health = if failed.is_empty() {
+                                        Health::Active
+                                    } else {
+                                        Health::NeedsSignatureUpdate
+                                    };
+                                    shared.verify = VerifyState::Done {
+                                        total,
+                                        failed: failed.clone(),
+                                    };
+                                }
+                                log_line(&verify_log_text(&VerifyState::Done { total, failed }));
                             }
                         }
                         let _ = proxy.send_event(UserEvent::RefreshStatus);
@@ -772,4 +994,71 @@ fn restore_original_client() {
     }
     files.sort();
     let _results = backup::restore(&files);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_rule_id_strips_numeric_prefix() {
+        assert_eq!(short_rule_id("04_render_dispatcher"), "04");
+        assert_eq!(short_rule_id("08_menu_type_filter"), "08");
+        assert_eq!(short_rule_id("15_preview_category_isolation"), "15");
+    }
+
+    #[test]
+    fn short_rule_id_keeps_non_numeric_ids_whole() {
+        assert_eq!(short_rule_id("runtime_bundle"), "runtime_bundle");
+        assert_eq!(short_rule_id("plain"), "plain");
+        assert_eq!(short_rule_id("_leading_underscore"), "_leading_underscore");
+    }
+
+    #[test]
+    fn verify_menu_text_reports_ok_with_rule_count() {
+        let text = verify_menu_text(&VerifyState::Done {
+            total: 16,
+            failed: vec![],
+        });
+        assert_eq!(text, "verify: OK (16 rules)");
+    }
+
+    #[test]
+    fn verify_menu_text_lists_broken_rules_by_short_id() {
+        let text = verify_menu_text(&VerifyState::Done {
+            total: 16,
+            failed: vec![
+                ("04_render_dispatcher".to_string(), "CountZero".to_string()),
+                ("08_menu_type_filter".to_string(), "FileUnresolved".to_string()),
+            ],
+        });
+        assert_eq!(text, "verify: broken — rules 04, 08");
+    }
+
+    #[test]
+    fn verify_menu_text_covers_pending_and_unavailable() {
+        assert_eq!(verify_menu_text(&VerifyState::Pending), "verify: not run yet");
+        assert_eq!(
+            verify_menu_text(&VerifyState::Unavailable("client not found".to_string())),
+            "verify: n/a (client not found)"
+        );
+    }
+
+    #[test]
+    fn verify_log_text_keeps_full_ids_and_statuses() {
+        let text = verify_log_text(&VerifyState::Done {
+            total: 16,
+            failed: vec![("04_render_dispatcher".to_string(), "CountZero".to_string())],
+        });
+        assert_eq!(text, "[verify] broken — 04_render_dispatcher (CountZero)");
+    }
+
+    #[test]
+    fn verify_log_text_reports_ok() {
+        let text = verify_log_text(&VerifyState::Done {
+            total: 16,
+            failed: vec![],
+        });
+        assert_eq!(text, "[verify] OK (16 rules)");
+    }
 }
