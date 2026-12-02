@@ -1419,6 +1419,7 @@
     enabled: true,   // false after definitive degradation
     syncing: false,  // reentrancy guard: overlapping syncs merge into one
     again: false,
+    evaluating: {},  // id -> true while a blob-import eval is in flight
   };
 
   // small string hash (FNV-1a-ish) + length: collision-proof enough for the
@@ -1454,33 +1455,86 @@
     return out;
   }
 
+  // Execution engine: dynamic import() of a blob: URL. This is the ONLY
+  // CSP-clean way to run dynamically delivered code in this page — Trusted
+  // Types is enforced for 'script' sinks, so eval of a string throws EvalError
+  // and every policy name (even allowlisted ones) fails createPolicy. TT does
+  // not apply to module loads, and script-src allows blob:. Verified against
+  // the live client. Module semantics come with the territory: each
+  // incarnation gets its own scope (no global let/const collisions on hot
+  // re-eval — the problem the old IIFE wrapper solved) and strict mode, which
+  // plugin authors must tolerate. Async by nature — resolves to {ok, types}
+  // after the module body has run.
   function dynEvalPlugin(id, code) {
     var before = dynSnapshot();
-    var ok = true;
     dynRecentEval.id = id;
     dynRecentEval.until = Date.now() + 250;
-    try {
-      // indirect eval in global scope, but the payload is wrapped in an IIFE:
-      // bare top-level let/const/class of the previous incarnation would otherwise
-      // collide in the global lexical environment on EVERY re-eval (hot update)
-      // with a SyntaxError thrown before any code runs. Baked plugins ship
-      // pre-wrapped, so the extra wrapper is a no-op for contract-following code.
-      // The sourceURL tail makes the fragment identifiable in devtools.
-      (0, eval)(
-        '(function(){\n' + String(code) + '\n})();\n' +
-        '//# sourceURL=devin-tab-plugin-' + encodeURIComponent(id) + '.js'
-      );
-    } catch (err) {
-      ok = false;
+    var blob = new Blob([
+      String(code) +
+      '\n//# sourceURL=devin-tab-plugin-' + encodeURIComponent(id) + '.js'
+    ], { type: 'text/javascript' });
+    var url = URL.createObjectURL(blob);
+    return import(url).then(function () {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+      // fresh attribution window opened at the END of evaluation, so async
+      // registrations (timers/promises in module code) land on this plugin —
+      // same semantics the synchronous eval used to provide
+      dynRecentEval.id = id;
+      dynRecentEval.until = Date.now() + 250;
+      var diff = dynDiff(before);
+      var count = 0;
+      for (var k in diff) count++;
+      if (!count) {
+        dtaWarn('dynamic plugin "' + id + '" evaluated but registered no tab type');
+      }
+      return { ok: true, types: diff };
+    }).catch(function (err) {
+      try { URL.revokeObjectURL(url); } catch (_) {}
       dtaLogErr('dynamic plugin "' + id + '" eval failed (isolated, other plugins unaffected):', err);
-    }
-    var diff = dynDiff(before);
-    var count = 0;
-    for (var k in diff) count++;
-    if (ok && !count) {
-      dtaWarn('dynamic plugin "' + id + '" evaluated but registered no tab type');
-    }
-    return { ok: ok, types: diff };
+      return { ok: false, types: {} };
+    });
+  }
+
+  // Async eval bookkeeping shared by the first-eval and hot-update paths.
+  // prevTypes: the previous incarnation's {type: def} map for hot updates,
+  // null on first eval. Runs the post-completion sync unconditionally — the
+  // payload may have changed mid-flight, and the reentrancy guard merges
+  // overlapping syncs anyway.
+  function dynRunEval(entry, hash, prevTypes) {
+    dynLoader.evaluating[entry.id] = true;
+    dynEvalPlugin(entry.id, entry.code).then(function (res) {
+      delete dynLoader.evaluating[entry.id];
+      if (!res.ok) {
+        // failed eval: previous incarnation (if any) stays fully intact,
+        // retry throttled or on next code change
+        dynLoader.failed[entry.id] = { hash: hash, at: Date.now() };
+      } else {
+        if (prevTypes) {
+          // eval succeeded — the old incarnation dies now: dispose every
+          // previous def exactly once (types may share def objects)
+          var disposedDefs = [];
+          for (var pt in prevTypes) {
+            var pd = prevTypes[pt];
+            if (pd && disposedDefs.indexOf(pd) === -1) {
+              disposedDefs.push(pd);
+              dynDisposeDef(pd);
+            }
+          }
+          // zombie cleanup: types the new version no longer registers must
+          // leave the menu — otherwise they stay clickable forever
+          var fresh = res.types;
+          for (var zt in prevTypes) {
+            if (!(zt in fresh) && registry[zt] === prevTypes[zt]) {
+              try { window.DevinTabAPI.unregisterTab(zt); } catch (_) {}
+            }
+          }
+        }
+        dynLoader.evaluated[entry.id] = hash;
+        dynLoader.types[entry.id] = res.types;
+        delete dynLoader.failed[entry.id];
+      }
+      dynSync();
+    });
   }
 
   function dynUnregister(id) {
@@ -1579,48 +1633,17 @@
             // never evaluated in this runtime session: eval + capture types.
             // evaluated is written ONLY on success — a transient failure must not
             // brick the plugin until restart; the next sync retries it.
-            var first = dynEvalPlugin(entry.id, entry.code);
-            if (first.ok) {
-              dynLoader.evaluated[entry.id] = hash;
-              dynLoader.types[entry.id] = first.types;
-              delete dynLoader.failed[entry.id];
-            } else {
-              dynLoader.failed[entry.id] = { hash: hash, at: Date.now() };
+            // The evaluating guard keeps overlapping syncs from double-evaluating
+            // while the blob import is in flight; bookkeeping lives in dynRunEval.
+            if (!dynLoader.evaluating[entry.id]) {
+              dynRunEval(entry, hash, null);
             }
           } else if (dynLoader.evaluated[entry.id] !== hash) {
             // hot update: same id, changed code — the ONLY re-eval path
-            dtaLog('dynamic plugin "' + entry.id + '" code changed, hot re-evaluating');
-            var res = dynEvalPlugin(entry.id, entry.code);
-            if (!res.ok) {
-              // failed re-eval: the previous incarnation is still alive in the registry,
-              // keep tracking its types untouched; retry throttled or on next code change
-              dynLoader.failed[entry.id] = { hash: hash, at: Date.now() };
-              continue;
+            if (!dynLoader.evaluating[entry.id]) {
+              dtaLog('dynamic plugin "' + entry.id + '" code changed, hot re-evaluating');
+              dynRunEval(entry, hash, dynLoader.types[entry.id] || {});
             }
-            // eval succeeded — the old incarnation dies now: dispose every
-            // previous def exactly once (types may share def objects). Doing it
-            // only after a successful eval means a failed hot update leaves the
-            // old incarnation fully intact, subscriptions included.
-            var disposedDefs = [];
-            for (var pt in prevTypes) {
-              var pd = prevTypes[pt];
-              if (pd && disposedDefs.indexOf(pd) === -1) {
-                disposedDefs.push(pd);
-                dynDisposeDef(pd);
-              }
-            }
-            dynLoader.evaluated[entry.id] = hash;
-            delete dynLoader.failed[entry.id];
-            var fresh = res.types;
-            var prevTypes = dynLoader.types[entry.id] || {};
-            // zombie cleanup: types the new version no longer registers must leave the
-            // menu — otherwise they stay clickable forever, mounting the dead v1 UI
-            for (var zt in prevTypes) {
-              if (!(zt in fresh) && registry[zt] === prevTypes[zt]) {
-                try { window.DevinTabAPI.unregisterTab(zt); } catch (_) {}
-              }
-            }
-            dynLoader.types[entry.id] = fresh;
           } else {
             // unchanged: ensure it is actually registered — covers the
             // removed-then-restored case without any re-eval
