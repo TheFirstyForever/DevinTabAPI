@@ -2,3 +2,7 @@ target/
 __pycache__/
 *.log
 *.pyc
+*.vsix
+.validation-snapshot/
+test-artifacts/
+.devin/session-state.md
