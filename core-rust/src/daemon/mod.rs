@@ -3,6 +3,7 @@
 
 mod backend;
 mod manifest;
+mod plugins_watcher;
 mod router;
 mod workshop;
 mod ws;
@@ -99,6 +100,27 @@ async fn async_main() -> Result<()> {
         // Slots were just created empty above, so the first start always succeeds.
         backend::start_supervisor(target, router.clone());
     }
+
+    // Hot-reload trigger: edits to installed plugin files broadcast
+    // plugins:changed, frontends re-pull and re-evaluate without a client
+    // restart. Best-effort — the workshop RPC broadcasts still cover
+    // install/toggle/uninstall if watching itself fails.
+    let _plugins_watcher = {
+        let _ = std::fs::create_dir_all(&tabs_dir);
+        let watcher_router = router.clone();
+        match plugins_watcher::start(tabs_dir.clone(), move || {
+            workshop::broadcast_plugins_changed(&watcher_router, "fs-change", "*");
+        }) {
+            Ok(watcher) => {
+                dlog!("[daemon] plugins watcher active on {}", tabs_dir.display());
+                Some(watcher)
+            }
+            Err(error) => {
+                dlog!("[daemon] plugins watcher unavailable: {error} — hot reload on file edits disabled");
+                None
+            }
+        }
+    };
 
     // Accept loop forever.
     loop {

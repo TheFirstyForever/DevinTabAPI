@@ -875,7 +875,7 @@ fn version_key(version: &str) -> Vec<u64> {
         .collect()
 }
 
-fn broadcast_plugins_changed(router: &Router, action: &str, id: &str) {
+pub(crate) fn broadcast_plugins_changed(router: &Router, action: &str, id: &str) {
     // Standard push envelope — frontends dispatch notifications strictly by
     // {"method":"push","params":{tab,channel,payload}} and silently drop bare frames.
     let message = json!({
