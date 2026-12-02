@@ -6,3 +6,20 @@ __pycache__/
 .validation-snapshot/
 test-artifacts/
 .devin/session-state.md
+
+# Internal tooling and working notes - canon-only, not part of the public repo
+.devin/
+PLAN.md
+STATE.md
+RECON.md
+AGENTS.md
+probe-rpc.js
+probe-ws.js
+cdp.py
+shot.py
+build_vsix.py
+test-e2e-daemon.py
+test-tab-api.py
+server/
+subagent-icon.svg
+docs/archive/
