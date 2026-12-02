@@ -172,6 +172,7 @@
 
     ws.onopen = function () {
       st.backoff = 500;
+      st.everConnected = true;
       // re-register all live subscriptions (covers first connect AND reconnects;
       // a fresh connection has no subscriptions server-side, so no dup risk)
       var key;
@@ -276,6 +277,7 @@
       subs: {},
       connectTimer: null,
       hello: null,
+      everConnected: false,
       // internal hooks fired on every successful (re)connect — used by the
       // dynamic plugin loader to resync whenever the daemon (re)appears
       openHooks: [],
@@ -298,13 +300,19 @@
       return Promise.reject(new Error('rpc invoke: params not serializable'));
     }
     return new Promise(function (resolve, reject) {
+      // fast-fail when the daemon has never been seen this session: queueing
+      // makes sense for transient drops (a connected daemon that momentarily
+      // restarted), but a never-connected one is almost certainly not running
+      // at all — hanging 30s per invoke freezes the whole workshop UI.
+      // 3s still covers a daemon that is mid-startup right now.
+      var timeoutMs = st.everConnected ? 30000 : 3000;
       var timer = setTimeout(function () {
         if (st.pending[id]) {
           delete st.pending[id];
           rpcRemoveFromQueue(st, id);
-          reject(new Error('rpc invoke timeout'));
+          reject(new Error(st.everConnected ? 'rpc invoke timeout' : 'daemon unavailable (never connected)'));
         }
-      }, 30000);
+      }, timeoutMs);
       st.pending[id] = { resolve: resolve, reject: reject, timer: timer, sent: false };
       if (rpcSend(st, str)) {
         st.pending[id].sent = true;
@@ -1398,6 +1406,12 @@
   // just retry on the next reconnect.
   // ---------------------------------------------------------------------------
 
+  // async-registration attribution: plugins registering types in a setTimeout/
+  // promise escape the eval-time registry diff. While a fresh eval is young,
+  // registerTab attributes the type to that plugin — zombie cleanup and the
+  // vanish path can then actually remove those late types. Imperfect when two
+  // plugins eval within one window, but leaks beat ghosts.
+  var dynRecentEval = { id: null, until: 0 };
   var dynLoader = {
     evaluated: {},   // id -> code hash of the last successfully evaluated payload
     types: {},       // id -> {type: def} map captured at eval time (for removal/re-register)
@@ -1443,6 +1457,8 @@
   function dynEvalPlugin(id, code) {
     var before = dynSnapshot();
     var ok = true;
+    dynRecentEval.id = id;
+    dynRecentEval.until = Date.now() + 250;
     try {
       // indirect eval in global scope, but the payload is wrapped in an IIFE:
       // bare top-level let/const/class of the previous incarnation would otherwise
@@ -1475,10 +1491,20 @@
       // different def object since we captured it, the type is no longer ours to remove —
       // unregistering would silently strip a live plugin's tab out of the menu.
       if (registry[type] !== types[type]) continue;
+      dynDisposeDef(types[type]);
       try { window.DevinTabAPI.unregisterTab(type); } catch (_) {}
     }
     // keep dynLoader.types[id] AND the hash: the def objects stay valid, so a
     // plugin reappearing with unchanged code is re-registered without re-eval
+  }
+
+  // Optional plugin lifecycle hook: a def may carry dispose() releasing its
+  // mount-time side effects (ws subscriptions, intervals, listeners). Called
+  // when the incarnation dies — vanish, replacement on hot update, zombie type
+  // cleanup. Without it every hot update leaks the old incarnation's effects.
+  function dynDisposeDef(def) {
+    if (!def || typeof def.dispose !== 'function') return;
+    try { def.dispose(); } catch (_) {}
   }
 
   function dynReregister(id) {
@@ -1511,8 +1537,16 @@
       var e = arr[i];
       if (!e || typeof e !== 'object') continue;
       var id = e.id != null ? String(e.id) : null;
+      if (!id) continue;
+      // tombstone: the daemon knows the plugin but cannot read its entry right
+      // now — keep it in the list so sync marks it seen and never unregisters
+      // a live tab over a transient read failure
+      if (e.error) {
+        out.push({ id: id, error: true, manifest: e.manifest || null });
+        continue;
+      }
       var code = e.entry_code != null ? e.entry_code : (e.code != null ? e.code : e.entry);
-      if (!id || typeof code !== 'string' || !code.length) continue;
+      if (typeof code !== 'string' || !code.length) continue;
       out.push({ id: id, code: code, manifest: e.manifest || null });
     }
     return out;
@@ -1530,6 +1564,12 @@
         for (i = 0; i < list.length; i++) {
           entry = list[i];
           seen[entry.id] = true;
+          if (entry.error) {
+            // tombstone: transiently unreadable on the daemon side — seen (so the
+            // vanish-cleanup never unregisters it) but untouched in every other way;
+            // the previously evaluated incarnation keeps running
+            continue;
+          }
           hash = dynHash(entry.code);
           var failedRec = dynLoader.failed[entry.id];
           if (failedRec && failedRec.hash === hash && (Date.now() - failedRec.at) < 30000) {
@@ -1556,6 +1596,18 @@
               // keep tracking its types untouched; retry throttled or on next code change
               dynLoader.failed[entry.id] = { hash: hash, at: Date.now() };
               continue;
+            }
+            // eval succeeded — the old incarnation dies now: dispose every
+            // previous def exactly once (types may share def objects). Doing it
+            // only after a successful eval means a failed hot update leaves the
+            // old incarnation fully intact, subscriptions included.
+            var disposedDefs = [];
+            for (var pt in prevTypes) {
+              var pd = prevTypes[pt];
+              if (pd && disposedDefs.indexOf(pd) === -1) {
+                disposedDefs.push(pd);
+                dynDisposeDef(pd);
+              }
             }
             dynLoader.evaluated[entry.id] = hash;
             delete dynLoader.failed[entry.id];
@@ -2044,9 +2096,17 @@
     }
 
     // ---------- discover: GitHub search ----------
+    // module-level cache: workshop state is per-mount, so without this every
+    // reopen of the tab re-hit the search API and burned the unauthenticated
+    // rate limit. 5 minute TTL; manual refresh forces a refetch.
+    var ghSearchCache = { at: 0, items: null };
     function loadDiscover(force) {
       if (state.gh.loading) return;
       if (state.gh.items && !force) return;
+      if (!force && ghSearchCache.items && (Date.now() - ghSearchCache.at) < 300000) {
+        state.gh.items = ghSearchCache.items;
+        return;
+      }
       state.gh.loading = true;
       state.gh.error = null;
       render();
@@ -2058,6 +2118,8 @@
       }).then(function (data) {
         state.gh.loading = false;
         state.gh.items = (data && data.items) || [];
+        ghSearchCache.at = Date.now();
+        ghSearchCache.items = state.gh.items;
         render();
         // for already-installed repos fetch the upstream manifest version in
         // the background — the Update button needs the comparison. Only those
@@ -2405,6 +2467,12 @@
       }
       var type = typeOf(def.id);
       registry[type] = def;
+      // late async registration inside a fresh eval window: attribute the type
+      // to that plugin so zombie cleanup and the vanish path can remove it
+      if (dynRecentEval.id && Date.now() < dynRecentEval.until) {
+        var lt = dynLoader.types[dynRecentEval.id];
+        if (lt && !lt[type]) lt[type] = def;
+      }
       // registration (or re-registration after a failed first attempt) must rebuild
       // the icon fresh — the cache memoizes even negative lookups, so without this
       // a type once rendered icon-less stays icon-less forever
