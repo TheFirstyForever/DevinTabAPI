@@ -17,6 +17,10 @@ jobs:
         with:
           toolchain: stable
 
+      # Same pin drop as CI: the gnu pin is for local machines without MSVC
+      - name: Drop local gnu toolchain pin
+        run: Remove-Item core-rust/rust-toolchain.toml -Force
+
       - name: Build release binaries
         working-directory: core-rust
         run: cargo build --release --locked

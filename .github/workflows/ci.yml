@@ -17,6 +17,12 @@ jobs:
         with:
           toolchain: stable
 
+      # core-rust/rust-toolchain.toml pins the gnu toolchain for local machines
+      # without MSVC; runners have MSVC preinstalled, so drop the pin and use
+      # the native default — newer rustup rejects the pinned channel name anyway
+      - name: Drop local gnu toolchain pin
+        run: Remove-Item core-rust/rust-toolchain.toml -Force
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
