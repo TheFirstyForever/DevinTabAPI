@@ -1343,13 +1343,23 @@
   // Consumed by registerSystemTab (live-insert) and __flushKt (lazy-init path).
   var frontTypes = [];
 
+  // reserved-id registrations are rejected in the public registerTab — but system
+  // tabs legitimately own those ids, so the internal path lifts the guard exactly
+  // for the duration of its own registration call and never for anything else
+  var allowReservedRegistration = false;
+
   // system tabs register FIRST and pin themselves to the head of the menu-type
   // array: direct unshift when the array already exists, priority unshift in
   // __flushKt when the lazy menu init runs afterwards.
   function registerSystemTab(def) {
     var type = typeOf(def.id);
     if (frontTypes.indexOf(type) === -1) frontTypes.push(type);
-    window.DevinTabAPI.registerTab(def);
+    allowReservedRegistration = true;
+    try {
+      window.DevinTabAPI.registerTab(def);
+    } finally {
+      allowReservedRegistration = false;
+    }
     if (window.__dtaKt) {
       var i = window.__dtaKt.indexOf(type);
       if (i > 0) {
@@ -1419,6 +1429,7 @@
     enabled: true,   // false after definitive degradation
     syncing: false,  // reentrancy guard: overlapping syncs merge into one
     again: false,
+    retryTimer: null, // pending backoff retry after a transient sync failure
     evaluating: {},  // id -> true while a blob-import eval is in flight
   };
 
@@ -1677,11 +1688,24 @@
         // definitive absence — old daemon build. Quiet degradation: dynamic
         // loading turns off, baked plugins are unaffected.
         dynLoader.enabled = false;
+        dynLoader.again = false; // loader is off for good — the stale flag must not outlive it
         try { console.debug('[DevinTab] dynamic plugin loading unavailable on this daemon, disabled'); } catch (_) {}
         return;
       }
       // transient failure (timeout/connection lost): the open-hook re-runs
-      // the sync after the next successful reconnect
+      // the sync after the next successful reconnect. If a change arrived
+      // mid-flight, the results we never got are already stale — re-run once
+      // with backoff instead of leaving `again` stuck forever. The backoff
+      // timer keeps a persistently failing daemon from causing a retry storm.
+      if (dynLoader.again) {
+        dynLoader.again = false;
+        if (!dynLoader.retryTimer) {
+          dynLoader.retryTimer = setTimeout(function () {
+            dynLoader.retryTimer = null;
+            dynSync();
+          }, 2000);
+        }
+      }
     });
   }
 
@@ -1932,6 +1956,19 @@
     var timers = [];
     var unsubs = [];
 
+    // timeouts self-remove from the tracking array once fired — otherwise every
+    // retry/refresh cycle leaves a dead handle in `timers` forever and the array
+    // grows without bound for as long as the workshop tab lives
+    function trackTimer(fn, ms) {
+      var h = setTimeout(function () {
+        var idx = timers.indexOf(h);
+        if (idx !== -1) timers.splice(idx, 1);
+        fn();
+      }, ms);
+      timers.push(h);
+      return h;
+    }
+
     var state = {
       tab: 'installed',       // 'installed' | 'discover'
       installed: [],
@@ -1990,11 +2027,11 @@
     function armAutoRetry() {
       if (retryArmed || dead) return;
       retryArmed = true;
-      timers.push(setTimeout(function () {
+      trackTimer(function () {
         retryArmed = false;
         if (dead || !state.daemonDead) return;
         loadInstalled(true);
-      }, 3000));
+      }, 3000);
     }
 
     function loadInstalled(quiet) {
@@ -2020,7 +2057,7 @@
     function refreshSoon() {
       // after mutating actions give the daemon a beat to settle backend state,
       // then re-pull — the plugins:changed subscription covers it too
-      timers.push(setTimeout(function () { if (!dead) loadInstalled(true); }, 600));
+      trackTimer(function () { if (!dead) loadInstalled(true); }, 600);
     }
 
     function doToggle(row) {
@@ -2489,6 +2526,13 @@
         throw new Error('DevinTabAPI.registerTab: {id, mount} required');
       }
       var type = typeOf(def.id);
+      // reserved namespace: 'workshop' would overwrite the built-in workshop's
+      // own registry def (typeOf prefixes dta_ — a user id 'workshop' collides
+      // with the system tab), 'plugins' is the daemon service namespace. A user
+      // plugin grabbing either breaks the platform itself, so reject loudly.
+      if (!allowReservedRegistration && (type === 'dta_workshop' || type === 'dta_plugins')) {
+        throw new Error('DevinTabAPI.registerTab: id "' + def.id + '" is reserved for system use');
+      }
       registry[type] = def;
       // late async registration inside a fresh eval window: attribute the type
       // to that plugin so zombie cleanup and the vanish path can remove it
