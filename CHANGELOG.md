@@ -3,6 +3,17 @@
 All notable changes to DevinTabAPI are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [SemVer](https://semver.org/).
 
+## [0.1.4] - 2026-12-03
+
+### Fixed
+- Plugin tabs visible in the redesigned add-tab dropdown again: the client update
+  replaced the menu with a new component that drops any type outside two hardcoded
+  Sets before rendering and blocks them in the click handler. New rules 17-19
+  append registered plugin types to the menu type list and let them pass both gates.
+- Blob-based module loading for plugin code: network-delivered plugin bundles now
+  execute as blob module imports, which passes the client security policy that
+  silently rejected direct evaluation.
+
 ## [0.1.3] - 2026-12-01
 
 ### Fixed
