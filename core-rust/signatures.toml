@@ -446,3 +446,41 @@ enabled = true
 #     chars; reference-build names are all 1-2 chars. Longer future names
 #     cause a safe skip, not a mispatch.
 # =============================================================================
+
+# --- 10. New add-tab menu (client redesign, Dec 2026) -------------------------
+# The redesigned + menu lives in a small lazy chunk and gates types twice:
+# a null-drop in the render map and a fixed-type gate in the click handler.
+# Types come in via the availableFixedTypes prop. dta_ types are in neither
+# hardcoded Set, so they are dropped before rendering. Three patches:
+# append plugin types to the sorted list, let them escape the null-drop,
+# and let them open through the click gate.
+
+[[rule]]
+id = "17_menu_v2_type_list"
+description = "New add-tab menu: append dta types to the sorted type list"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "refpr:"
+pattern = '''\[\.\.\.(?P<src>[A-Za-z_$][A-Za-z0-9_$]{0,3})\]\.sort\(\((?P<a>[A-Za-z_$][A-Za-z0-9_$]{0,3}),(?P<b>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)=>'''
+replacement_template = '''[...new Set([...${src},...(window.DevinTabAPI&&window.DevinTabAPI.__listTypes?window.DevinTabAPI.__listTypes():[])])].sort((${a},${b})=>'''
+marker = '''__listTypes\?'''
+enabled = true
+
+[[rule]]
+id = "18_menu_v2_null_gate"
+description = "New add-tab menu render: let dta types escape the null-drop gate"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "refpr:"
+pattern = '''return!(?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)&&!(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\?null:'''
+replacement_template = '''return!${fn}(${arg})&&!${set}.has(${arg})&&!${arg}.startsWith(`dta_`)?null:'''
+marker = '''startsWith\(`dta_`\)\?null:'''
+enabled = true
+
+[[rule]]
+id = "19_menu_v2_click_gate"
+description = "New add-tab menu click: let dta types open through the fixed-type gate"
+file_glob = "chunk-app-initial-*.js"
+file_hint = "refpr:"
+pattern = '''if\((?P<fn>[A-Za-z_$][A-Za-z0-9_$]{0,3})\((?P<arg>[A-Za-z_$][A-Za-z0-9_$]{0,3})\)\|\|(?P<set>[A-Za-z_$][A-Za-z0-9_$]{0,3})\.has\([A-Za-z_$][A-Za-z0-9_$]{0,3}\)\)\{(?P<open>[A-Za-z_$][A-Za-z0-9_$]{0,3})\(\{type:'''
+replacement_template = '''if(${fn}(${arg})||${set}.has(${arg})||${arg}.startsWith(`dta_`)){${open}({type:'''
+marker = '''startsWith\(`dta_`\)\)\{'''
+enabled = true
