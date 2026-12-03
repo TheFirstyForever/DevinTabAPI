@@ -106,6 +106,17 @@ Every entry should show `PATCHED`, plus `runtime bundle: injected`.
 
 A reload (`Ctrl+R`) is **not enough** - Electron caches compiled modules in memory. Fully close the client and start it again - the usual way, no extra flags. Open a session, press **+** in the session tab strip: your plugin tabs will appear in the menu.
 
+### Two places where tabs open
+
+The client has two distinct surfaces for opening tabs, and they look nothing alike:
+
+- **The** **`+`** **button in the session tab strip** - a small dropdown menu next to the open tabs.
+- **The Alt+T quick-open window** - a separate floating box with a search field, where you can type either a page URL or a tab type.
+
+Both surfaces are patched and show plugin tabs. If a tab is missing in one of them, try the other - it doubles as a quick check of which side the problem is on.
+
+One peculiarity: the client developers rewrote the **+** menu and are rolling it out gradually, in waves. So its appearance can **change mid-session, with no restart**: one thing today, another an hour later, then back again. That is not a breakage and not the patch acting up - the server hands out different interface variants while the rollout runs. Both variants (old and new) are already covered by the patches, so plugin tabs should be visible in either. If they are not - that is a reason for an issue, noting which exact menu variant was on screen.
+
 ### Rollback / restore
 
 ```bat
@@ -445,6 +456,8 @@ Styling tips: adapt to the host by reading `context.ui.theme` once and subscribi
 | A disabled tab never re-enables itself | Enabling is an explicit action: either the workshop toggle or deleting `disabled.marker` inside the tab folder | Same as above; if enabling fails, the tab backend most likely exits instantly on startup - check its log from the workshop. |
 | Tray status stuck on `Needs Signature Update` | A major client update invalidated the anchors and the over-the-air signature update failed | Check connectivity to GitHub, then `Re-apply Patch & Check Signatures`. If that does not help - the signatures in the repository need an update, open an issue. |
 | Hot-installed tab missing from the **+** menu | The client's menu cache sometimes lags behind dynamic registrations | Close and reopen the **+** menu once; if it is still missing - use `Restart Daemon & Backends` in the tray menu. |
+| The **+** menu appearance changes on its own, mid-session | Server-side gradual rollout of the redesigned menu: the client is flipped between the old and new variant remotely | Not a breakage - nothing to do. Both variants are covered by the patches, plugin tabs are visible in either. You can also check via the Alt+T window - it reads the shared catalog and always works. |
+| Tabs missing from the new variant of the **+** menu (with Search/Changes/Previews items), but present in Alt+T | Signatures too old - the new menu is only covered starting with v0.1.4 | Update the signatures (`Re-apply Patch & Check Signatures` in the tray) or install the latest release, then fully restart the client. |
 | `cargo build` fails on Windows in `getrandom`/`raw-dylib` | `tokio-tungstenite` was raised above `=0.26.0` | Restore the exact pin, `cargo update -p tokio-tungstenite --precise 0.26.0`, rebuild. |
 
 
