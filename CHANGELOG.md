@@ -3,6 +3,19 @@
 All notable changes to DevinTabAPI are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [SemVer](https://semver.org/).
 
+## [0.1.5] - 2026-12-08
+
+### Fixed
+- First launch no longer silently does nothing when Devin Desktop is not running:
+  the bootstrap used to offer patching only with the client already up, so the most
+  natural order for a new user — install DevinTab first, open the client later —
+  produced neither a dialog nor a patch. A stopped client is now patched immediately
+  without any restart prompt, followed by a single setup confirmation.
+- Client restart during patching is now a real cold start: instead of a fixed 3s
+  sleep, the tray waits until every Devin.exe process has actually exited (up to
+  10s) before touching the files, so the patch can no longer race a half-dead
+  client still holding the old build in memory.
+
 ## [0.1.4] - 2026-12-03
 
 ### Fixed
