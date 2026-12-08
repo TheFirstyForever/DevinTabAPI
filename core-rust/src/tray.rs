@@ -63,6 +63,7 @@ mod win32 {
     pub const MB_YESNO: u32 = 0x4;
     pub const MB_ICONWARNING: u32 = 0x30;
     pub const MB_ICONERROR: u32 = 0x10;
+    pub const MB_ICONINFORMATION: u32 = 0x40;
     pub const MB_SYSTEMMODAL: u32 = 0x1000;
     pub const IDYES: i32 = 6;
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -527,7 +528,9 @@ fn apply_outcome(
 // ---------------------------------------------------------------------------
 
 /// Kill every running Devin.exe (exact name match — never DevinTab.exe or
-/// devin-tab-cli.exe), waiting briefly for them to exit.
+/// devin-tab-cli.exe), then wait until they are actually gone: patching or
+/// restarting against a half-dead client is how fake restarts happen —
+/// the window closes but a background process keeps the old code alive.
 fn stop_devin_client() {
     let mut system = sysinfo::System::new();
     system.refresh_processes();
@@ -538,9 +541,24 @@ fn stop_devin_client() {
             killed = true;
         }
     }
-    if killed {
-        std::thread::sleep(Duration::from_secs(3));
+    if !killed {
+        return;
     }
+    // Poll until every Devin.exe is really dead, up to ~10 seconds. A fixed
+    // sleep is not enough: Electron can linger while flushing state, and a
+    // survivor means the files we are about to patch are still in use.
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(250));
+        system.refresh_processes();
+        let still_alive = system
+            .processes()
+            .values()
+            .any(|p| p.name().eq_ignore_ascii_case("devin.exe"));
+        if !still_alive {
+            return;
+        }
+    }
+    log_line("[client] warning: Devin.exe still running after 10s — proceeding anyway");
 }
 
 fn devin_exe_path() -> Option<PathBuf> {
@@ -738,25 +756,48 @@ pub fn run() {
         std::thread::Builder::new()
             .name("bootstrap".to_string())
             .spawn(move || {
-                // Identify state before touching anything.
-                let pristine_needs_patch = match find_assets_dir(None) {
+                // Identify state before touching anything. First run =
+                // the client needs the patch and NOTHING is patched yet.
+                // Whether the client is running only decides HOW we patch:
+                // a stopped client is patched silently right away (no restart
+                // needed at all), a running one requires the restart dialog.
+                let first_run: Option<bool> = match find_assets_dir(None) {
                     Ok(assets) => match load_signatures(None) {
                         Ok(rules) => {
                             let (needs, failures) = assess(&assets, &rules);
-                            needs && failures == 0 && client_running() && {
-                                // Only treat as first run when NOTHING is
-                                // patched yet: marker absence in every rule.
-                                PatchEngine::verify(&rules, &assets)
-                                    .iter()
-                                    .all(|r| r.status != RuleStatus::AlreadyPatched)
+                            let nothing_patched = PatchEngine::verify(&rules, &assets)
+                                .iter()
+                                .all(|r| r.status != RuleStatus::AlreadyPatched);
+                            if needs && failures == 0 && nothing_patched {
+                                Some(client_running())
+                            } else {
+                                None
                             }
                         }
-                        Err(_) => false,
+                        Err(_) => None,
                     },
-                    Err(_) => false,
+                    Err(_) => None,
                 };
 
-                if pristine_needs_patch {
+                if let Some(client_was_running) = first_run {
+                    if !client_was_running {
+                        // Easiest case — and the most common first-launch one:
+                        // the user started DevinTab before opening the client.
+                        // No restart is needed, so no dialog either: patch now
+                        // and confirm with a single informational message.
+                        log_line("[bootstrap] first run, client not running — patching immediately");
+                        let outcome = maintain_patch(true, &suppress_until);
+                        let changed = outcome.changed;
+                        apply_outcome(outcome, &shared, &proxy);
+                        if changed {
+                            message_box(
+                                "DevinTab is set up: Devin Desktop was patched successfully.\n\nThe Tabs Workshop will appear in the session tab strip when you launch the client.",
+                                "DevinTab Setup",
+                                win32::MB_ICONINFORMATION | win32::MB_SYSTEMMODAL,
+                            );
+                        }
+                        return;
+                    }
                     let answer = message_box(
                         "DevinTab needs to patch Devin Desktop, which requires a full restart of the client.\n\nRestart Devin Desktop now?",
                         "DevinTab Setup",
